@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MedStore</string>
+    <string name="menu_backup_now">Abhi backup karein</string>
+    <string name="menu_choose_folder">Backup folder chunein</string>
+    <string name="menu_restore">Purana backup wapas lein</string>
+    <string name="first_run_title">Naya phone ya naya store?</string>
+    <string name="first_run_message">Agar pehle kisi phone par MedStore chalaya tha, to backup folder chunein. Data, settings aur photos wapas aa jayen ge.</string>
+    <string name="first_run_restore">Backup se wapas lein</string>
+    <string name="first_run_new">Naya store shuru karein</string>
+</resources>

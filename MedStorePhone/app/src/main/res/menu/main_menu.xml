@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<menu xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:id="@+id/m_backup_now" android:title="@string/menu_backup_now" android:showAsAction="never" />
+    <item android:id="@+id/m_choose_folder" android:title="@string/menu_choose_folder" android:showAsAction="never" />
+    <item android:id="@+id/m_restore" android:title="@string/menu_restore" android:showAsAction="never" />
+</menu>

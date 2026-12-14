@@ -1,0 +1,13 @@
+{
+  "owner": "Qadam Tech Solutions",
+  "whatsapp": "923209096921",
+  "pay_text": "Qadam Tech Solutions\nUnlock code ke liye payment karein:\nEasypaisa / JazzCash: 03209096921\nBank: ______\nPayment ke baad receipt ka screenshot aur Machine ID is number par WhatsApp karein, code kuch ghanton mein mil jayega.",
+  "register_url": "",
+  "google_client_id": "279858127388-77tl30le7ddbcth06m7b9p044d3im3cg.apps.googleusercontent.com",
+  "update_url": "https://github.com/unknown15611/medstore-downloads/releases/latest/download/update.json",
+  "update_mirrors": [
+    "https://raw.githubusercontent.com/unknown15611/medstore-downloads/main/latest/update.json",
+    "https://qadammedstore.duckdns.org/dl/update.json"
+  ],
+  "oracle_url": "https://qadammedstore.duckdns.org"
+}

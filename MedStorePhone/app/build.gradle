@@ -1,0 +1,55 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'com.chaquo.python'
+}
+
+android {
+    namespace 'com.qadamtech.medstore'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'com.qadamtech.medstore'
+        minSdk 24
+        targetSdk 35
+        versionCode 60001
+        versionName '5.10.0'
+        ndk {
+            // One APK covers 64-bit and 32-bit phones. Add 'x86_64' only for an emulator build.
+            abiFilters 'arm64-v8a', 'armeabi-v7a'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions {
+        jvmTarget = '17'
+    }
+}
+
+chaquopy {
+    defaultConfig {
+        version '3.11'
+        // Windows only, when Python 3.11 is not on PATH, uncomment and point to it:
+        // buildPython 'C:/Path/To/Python311/python.exe'
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.13.1'
+    implementation 'androidx.activity:activity-ktx:1.9.2'
+    implementation 'androidx.work:work-runtime-ktx:2.9.1'
+    implementation 'androidx.documentfile:documentfile:1.0.1'
+}

@@ -1,0 +1,16 @@
+# Android build output and local settings
+MedStorePhone/app/build/
+MedStorePhone/.gradle/
+MedStorePhone/.idea/
+MedStorePhone/local.properties
+MedStorePhone/gradle/wrapper/gradle-wrapper.jar
+
+# Signing keys: never commit
+*.jks
+*.keystore
+
+# Python caches and built packages
+__pycache__/
+*.pyc
+*.apk
+*.aab

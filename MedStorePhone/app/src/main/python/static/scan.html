@@ -1,0 +1,56 @@
+<!doctype html><html lang="ur"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0b5ed7"><title>Qadam Scanner</title>
+<style>
+:root{--bg:#f4f6fb;--fg:#17202a;--card:#fff;--pri:#0b5ed7;--ok:#1a7f37;--bad:#b42318}
+@media(prefers-color-scheme:dark){:root{--bg:#10151c;--fg:#e8edf3;--card:#1a212b}}
+*{box-sizing:border-box}body{margin:0;font:17px system-ui,sans-serif;background:var(--bg);color:var(--fg)}
+.w{max-width:520px;margin:auto;padding:14px}.c{background:var(--card);border-radius:14px;padding:14px;margin-bottom:12px;box-shadow:0 1px 4px #0002}
+h1{font-size:20px;margin:4px 0 10px}input,button{font:inherit;padding:12px;border-radius:10px;border:1px solid #8886;width:100%;margin-top:8px;background:var(--card);color:var(--fg)}
+button{background:var(--pri);color:#fff;border:0;font-weight:600}button.s{background:#6b7785}
+video{width:100%;border-radius:12px;background:#000;max-height:50vh}.seg{display:flex;gap:8px}.seg button{margin:0}.seg .off{background:#6b7785}
+#last{font-size:22px;font-weight:700;text-align:center;min-height:30px}.m{color:#778;font-size:14px}.ok{color:var(--ok)}.bad{color:var(--bad)}
+</style></head><body><div class="w">
+<div class="c" id="lg" style="display:none"><h1>Qadam Scanner - Login</h1><input id="u" placeholder="Username" autocapitalize="none"><input id="p" type="password" placeholder="Password"><button id="lgb">Login</button><div id="le" class="bad"></div></div>
+<div class="c" id="sc" style="display:none"><h1>📷 Scanner <span class="m" id="who"></span></h1>
+<div class="seg"><button id="mmed">Dawai (bill mein)</button><button id="mmr" class="off">MR number</button></div>
+<video id="v" playsinline muted style="margin-top:10px;display:none"></video>
+<button id="cam">Camera shuru karein</button>
+<label class="m" style="display:block;margin-top:10px">Camera na chale to photo kheenchein:</label><input id="ph" type="file" accept="image/*" capture="environment">
+<input id="man" placeholder="Ya code khud likhein" inputmode="numeric"><button class="s" id="send">Bhejein</button>
+<button id="invb" style="margin-top:14px">📄 Invoice ki photo bhejein</button><input id="inv" type="file" accept="image/*" capture="environment" style="display:none">
+<div id="last" style="margin-top:12px">-</div><div class="m" id="msg"></div><button class="s" id="lo">Logout</button></div>
+</div><script src="/bardec.js"></script><script>
+const $=s=>document.querySelector(s);let tok=null,mode='',det=null,stream=null,last='',lt=0;
+try{tok=localStorage.getItem('tok')}catch(e){}
+async function api(p,b){const r=await fetch(p,{method:b?'POST':'GET',headers:{'Content-Type':'application/json',...(tok?{Authorization:'Bearer '+tok}:{})},body:b?JSON.stringify(b):undefined});const j=await r.json().catch(()=>({}));if(!r.ok)throw {status:r.status,message:j.error||'Error'};return j}
+function show(){if(!tok){$('#lg').style.display='';$('#sc').style.display='none'}else{$('#lg').style.display='none';$('#sc').style.display='';api('/api/me').then(r=>$('#who').textContent=r.username||'').catch(e=>{if(e.status===401){tok=null;try{localStorage.removeItem('tok')}catch(x){}show()}})}}
+$('#lgb').onclick=async()=>{try{const r=await api('/api/login',{username:$('#u').value,password:$('#p').value});tok=r.token;try{localStorage.setItem('tok',tok)}catch(e){}show()}catch(e){$('#le').textContent=e.message}};
+$('#lo').onclick=()=>{stop();tok=null;try{localStorage.removeItem('tok')}catch(e){}show()};
+function setMode(m){mode=m;$('#mmed').classList.toggle('off',m==='MR');$('#mmr').classList.toggle('off',m!=='MR')}
+$('#mmed').onclick=()=>setMode('');$('#mmr').onclick=()=>setMode('MR');
+async function push(code){code=String(code||'').trim();if(!code)return;try{await api('/api/scan',{code:(mode==='MR'?'MR:':'')+code});$('#last').textContent=code;$('#last').className='ok';$('#msg').textContent='PC par pohanch gaya'+(mode==='MR'?' (MR)':'');if(navigator.vibrate)navigator.vibrate(60)}catch(e){$('#last').className='bad';$('#msg').textContent=e.message}}
+function stop(){const t=document.getElementById('tch');if(t)t.remove();if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}$('#v').style.display='none';$('#cam').textContent='Camera shuru karein'}
+function getDet(){return det||(det=makeDetector())}
+$('#cam').onclick=async()=>{if(stream){stop();return}
+  if(!(navigator.mediaDevices&&navigator.mediaDevices.getUserMedia)||!window.isSecureContext){$('#msg').innerHTML='<span class="bad">Camera ke liye https:// wala link kholna hai (pehli dafa "Advanced > Continue" dabayein).</span>';return}
+  try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment',width:{ideal:1280},height:{ideal:720},focusMode:'continuous'}})}catch(e){$('#msg').innerHTML='<span class="bad">Camera ki ijazat nahi mili</span>';return}
+  const v=$('#v');v.srcObject=stream;v.style.display='';await v.play();
+  try{const tr=stream.getVideoTracks()[0],cp=(tr.getCapabilities&&tr.getCapabilities())||{};if(cp.focusMode&&cp.focusMode.includes('continuous'))tr.applyConstraints({advanced:[{focusMode:'continuous'}]}).catch(()=>{});let tb=$('#tch');if(cp.torch){if(!tb){tb=document.createElement('button');tb.id='tch';tb.className=$('#cam').className;tb.textContent='🔦 Torch';$('#cam').after(tb)}let on=false;tb.onclick=()=>{on=!on;tr.applyConstraints({advanced:[{torch:on}]}).catch(()=>{})}}}catch(e){}
+  $('#cam').textContent='Camera band karein';
+  (async function loop(){while(stream){try{const r=await getDet().detect(v);if(r.length){const c=r[0].rawValue;if(c!==last||Date.now()-lt>2500){last=c;lt=Date.now();await push(c)}}}catch(e){}await new Promise(z=>setTimeout(z,250))}})()};
+$('#ph').onchange=async e=>{const f=e.target.files[0];if(!f)return;const d=getDet();try{const bm=await createImageBitmap(f);const r=await d.detect(bm);if(r.length)await push(r[0].rawValue);else $('#msg').innerHTML='<span class="bad">Photo mein barcode nahi mila (barcode seedha, saaf aur poora dikhaye) dobara kheenchein</span>'}catch(x){$('#msg').textContent='Photo parhi nahi gayi'}e.target.value=''};
+$('#send').onclick=()=>{push($('#man').value);$('#man').value=''};$('#man').onkeydown=e=>{if(e.key==='Enter')$('#send').click()};
+async function sendInvoice(f){
+  $('#msg').textContent='Photo bhej rahe hain...';$('#msg').className='m';
+  try{
+    let blob=f;   // chhoti photo bhejein (phone ka data bachta hai): 1600px tak, JPEG
+    try{const bm=await createImageBitmap(f);const k=Math.min(1,1600/Math.max(bm.width,bm.height));const c=document.createElement('canvas');c.width=Math.round(bm.width*k);c.height=Math.round(bm.height*k);c.getContext('2d').drawImage(bm,0,0,c.width,c.height);blob=(await new Promise(z=>c.toBlob(z,'image/jpeg',0.85)))||f}catch(e){}
+    if(blob.size>8*1024*1024)throw {message:'Photo bahut bari hai, dobara kheenchein'};
+    const b64=await new Promise((z,rj)=>{const fr=new FileReader();fr.onload=()=>z(String(fr.result).split(',')[1]||'');fr.onerror=rj;fr.readAsDataURL(blob)});
+    const r=await api('/api/scan/photo',{data:b64,filename:'invoice-'+Date.now()+'.jpg'});
+    $('#last').textContent='📄 Invoice #'+r.id;$('#last').className='ok';$('#msg').className='m';$('#msg').textContent=r.message||'PC par pohanch gaya';if(navigator.vibrate)navigator.vibrate(60)
+  }catch(e){$('#last').className='bad';$('#msg').className='bad';$('#msg').textContent=e.message||'Invoice nahi bheji ja saki, dobara try karein'}
+}
+$('#invb').onclick=()=>$('#inv').click();
+$('#inv').onchange=e=>{const f=e.target.files[0];e.target.value='';if(f)sendInvoice(f)};
+show();
+</script></body></html>
