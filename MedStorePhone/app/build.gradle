@@ -12,8 +12,8 @@ android {
         applicationId 'com.qadamtech.medstore'
         minSdk 24
         targetSdk 35
-        versionCode (System.getenv("MEDSTORE_VERSION_CODE") ?: "60001").toInteger()
-        versionName (System.getenv("MEDSTORE_VERSION_NAME") ?: '5.10.0')
+        versionCode(Integer.parseInt(System.getenv("MEDSTORE_VERSION_CODE") ?: "60001"))
+        versionName(System.getenv("MEDSTORE_VERSION_NAME") ?: "5.10.0")
         ndk {
             // One APK covers 64-bit and 32-bit phones. Add 'x86_64' only for an emulator build.
             abiFilters 'arm64-v8a', 'armeabi-v7a'
