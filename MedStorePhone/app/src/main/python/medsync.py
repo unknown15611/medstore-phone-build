@@ -18,10 +18,16 @@ Sync is OFF until the owner turns it on in Settings (settings key sync_on = 1).
   stored refresh token. Users, passwords, licence and device settings never leave the PC.
 """
 import datetime
+import hashlib
+import hmac
+import http.client
 import json
 import os
 import re
+import secrets
+import socket
 import sqlite3
+import ssl
 import threading
 import time
 import urllib.error
@@ -71,6 +77,17 @@ CYCLE_BUDGET = 90         # seconds per push loop
 # SQL for "now" in ms (UTC). The change triggers store it, so the HLC of a local write is the time of the edit,
 # not the time of the next sync round (an offline PC's older edit must not beat a newer edit from another PC).
 NOW_MS = "CAST((julianday('now') - 2440587.5) * 86400000.0 AS INTEGER)"
+# 5.11: same-Wi-Fi link (LAN). Pairing window, live round period, backoff for an unreachable peer.
+LAN_PAIR_SALT = b"medstore-lan-pair-v1"
+LAN_PBKDF_ROUNDS = 200000
+LAN_WINDOW_S = 300        # host ka pairing code window (seconds)
+LAN_WINDOW_TRIES = 20     # ek window mein joiner ki koshishein
+LAN_DISC_PORT_DEFAULT = int(os.environ.get("MEDSTORE_LAN_DISC_PORT") or 8445)
+LAN_TICK = max(1, int(os.environ.get("MEDSTORE_LAN_TICK") or 5))        # jab peer jawab de: har 5 second round
+LAN_BACKOFF = max(1, int(os.environ.get("MEDSTORE_LAN_BACKOFF") or 30))  # peer jawab na de: itne second baad dobara
+LAN_PAGE = 300
+LAN_SKEW_MS = 300000      # request ka time 5 minute se zyada farq ho to reject
+JOURNAL_KEEP_DAYS = 45    # relay log: itne din tak (applied set ke barabar)
 
 SYSTEM_SCHEMA = """
 CREATE TABLE IF NOT EXISTS sync_meta(k TEXT PRIMARY KEY, v TEXT);
@@ -82,7 +99,78 @@ CREATE TABLE IF NOT EXISTS sync_tomb(tbl TEXT, uid TEXT, hlc TEXT, PRIMARY KEY(t
 CREATE TABLE IF NOT EXISTS sync_applied(op_id TEXT PRIMARY KEY, at TEXT);
 CREATE TABLE IF NOT EXISTS sync_parked(op_id TEXT PRIMARY KEY, body TEXT, tries INTEGER DEFAULT 0, err TEXT DEFAULT '', at TEXT);
 CREATE TABLE IF NOT EXISTS sync_outbox(seq INTEGER PRIMARY KEY AUTOINCREMENT, op_id TEXT UNIQUE, body TEXT, at TEXT);
+CREATE TABLE IF NOT EXISTS sync_journal(seq INTEGER PRIMARY KEY AUTOINCREMENT, op_id TEXT UNIQUE, origin TEXT DEFAULT '', via TEXT DEFAULT 'local', src TEXT DEFAULT '', body TEXT, at TEXT);
 """
+
+
+# ---------------------------------------------------------------- shared folder (5.11, Google Drive folder)
+DRIVE_PREFIX = "medstore-"          # file in the shared folder: medstore-<store>-<device id>.jsonl (one per PC)
+DRIVE_BATCH = 500                   # lines written per step
+DRIVE_READ_MAX = 4 * 1024 * 1024    # bytes read per file per round (the rest waits for the next round)
+DRIVE_HEAD = 256                    # bytes of a file's start remembered, to notice a replaced file
+DEV_RE = re.compile(r"[0-9a-f]{16,64}")
+
+
+def drive_safe(store):
+    return re.sub(r"[^A-Za-z0-9]+", "_", store or "").strip("_")[:40] or "store"
+
+
+def drive_name(store, dev):
+    return "%s%s-%s.jsonl" % (DRIVE_PREFIX, drive_safe(store), dev)
+
+
+def drive_append(path, data):
+    """Adds whole lines to this PC's own file in the shared folder. If an earlier write was cut short, that partial
+    line (only ever ours) is removed first, so new lines always start on a line of their own."""
+    with open(path, "ab"):
+        pass                                # makes the file when it is not there yet
+    with open(path, "r+b") as fh:
+        size = fh.seek(0, os.SEEK_END)
+        if size:
+            fh.seek(size - 1)
+            if fh.read(1) != b"\n":
+                cut, pos = 0, size
+                while pos > 0 and not cut:
+                    step = min(4096, pos)
+                    pos -= step
+                    fh.seek(pos)
+                    i = fh.read(step).rfind(b"\n")
+                    if i >= 0:
+                        cut = pos + i + 1
+                fh.truncate(cut)
+        fh.seek(0, os.SEEK_END)
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _parse_lines(raw):
+    """Whole lines of a folder file -> (ops, number of lines that could not be read). Never raises."""
+    ops, bad = [], 0
+    for line in raw.split(b"\n"):
+        if not line.strip():
+            continue
+        try:
+            op = json.loads(line.decode("utf-8"))
+        except ValueError:
+            bad += 1
+            continue
+        if isinstance(op, dict) and op.get("id"):
+            ops.append(op)
+        else:
+            bad += 1
+    return ops, bad
+
+
+def _head_ok(fh, head):
+    """The file still starts with the bytes it had at the last read, so it is not a different file."""
+    try:
+        n, digest = head.split(":", 1)
+        n = int(n)
+    except ValueError:
+        return True                         # nothing saved yet
+    fh.seek(0)
+    return hashlib.sha256(fh.read(n)).hexdigest() == digest
 
 
 class SyncError(Exception):
@@ -133,6 +221,90 @@ def item_code_trigger_sql():
         "WHEN NEW.item_code IS NULL OR TRIM(NEW.item_code)='' "
         "BEGIN UPDATE medicines SET item_code=" + nxt + " WHERE id=NEW.id; END",
     ]
+
+
+class PairRefused(Exception):
+    """Pairing step refused: HTTP status for the joiner, message in Roman Urdu."""
+
+    def __init__(self, status, msg):
+        Exception.__init__(self, msg)
+        self.status = status
+
+
+def pair_key(code):
+    """6-digit code -> 32-byte key (PBKDF2). Only used during pairing; the code is never stored."""
+    return hashlib.pbkdf2_hmac("sha256", str(code).encode("utf-8"), LAN_PAIR_SALT, LAN_PBKDF_ROUNDS)
+
+
+def _hm(k, msg):
+    return hmac.new(k, msg.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def mac_h_of(k, nj, nh, dev_j, dev_h, store, fp_h):
+    return _hm(k, "H|%s|%s|%s|%s|%s|%s" % (nj, nh, dev_j, dev_h, store, fp_h))
+
+
+def mac_j_of(k, nh, nj, dev_j, dev_h, fp_j):
+    return _hm(k, "J|%s|%s|%s|%s|%s" % (nh, nj, dev_j, dev_h, fp_j))
+
+
+def link_of(k, nj, nh, dev_j, dev_h, fp_h, fp_j):
+    """The link secret (hex, 32 bytes). Both sides compute it; it signs every LAN request after pairing."""
+    return _hm(k, "LINK|%s|%s|%s|%s|%s|%s" % (nj, nh, dev_j, dev_h, fp_h, fp_j))
+
+
+def lan_sign(secret_hex, method, target, ts, body):
+    msg = "%s|%s|%s|%s" % (method, target, ts, hashlib.sha256(body or b"").hexdigest())
+    return hmac.new(bytes.fromhex(secret_hex), msg.encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def https_call(addr, port, method, path, body=None, headers=None, timeout=3.0, pin=None):
+    """(cert fingerprint seen, HTTP status, parsed JSON). The peer's self-signed certificate is checked by the caller
+    (pinned fingerprint), not by the CA chain. Network trouble raises SyncError (no secrets in the text)."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    if body is None:
+        raw = b""
+    elif isinstance(body, (bytes, bytearray)):
+        raw = bytes(body)
+    else:
+        raw = json.dumps(body).encode("utf-8")
+    hdr = dict(headers or {})
+    if raw:
+        hdr["Content-Type"] = "application/json"
+    conn = http.client.HTTPSConnection(addr, int(port), timeout=timeout, context=ctx)
+    try:
+        conn.connect()
+        der = conn.sock.getpeercert(binary_form=True) or b""
+        fp = hashlib.sha256(der).hexdigest() if der else ""
+        if pin and fp != pin:       # nothing is sent to a device that is not the paired one
+            raise SyncError("lan: certificate changed (pairing dobara karein)")
+        conn.request(method, path, body=raw or None, headers=hdr)
+        resp = conn.getresponse()
+        data = resp.read()
+        status = resp.status
+    except (OSError, ssl.SSLError, http.client.HTTPException, ValueError) as e:
+        raise SyncError("lan: %s" % type(e).__name__)
+    finally:
+        conn.close()
+    try:
+        parsed = json.loads(data.decode("utf-8") or "null")
+    except ValueError:
+        parsed = {"error": "bad reply"}
+    return fp, status, parsed
+
+
+def https_peer(peer, method, path, body, own_dev, timeout=3.0):
+    """Signed request to a paired peer; the TLS certificate must match the fingerprint stored at pairing."""
+    ts = str(_now_ms())
+    raw = b"" if body is None else json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    hdr = {"X-MS-Dev": own_dev, "X-MS-Ts": ts, "X-MS-Sig": lan_sign(peer["secret"], method, path, ts, raw)}
+    fp, status, parsed = https_call(peer["addr"], peer["port"], method, path, raw if raw else None, hdr, timeout,
+                                    pin=peer.get("fp") or None)
+    if status >= 300:
+        raise SyncError("lan HTTP %s" % status)
+    return parsed
 
 
 def _ts_string(sec):
@@ -307,7 +479,17 @@ class Transport:
 
 
 class Engine:
-    def __init__(self, conn, lock, device_id, prefix="", log=None):
+    def __init__(self, conn, lock, device_id, prefix="", log=None, device_path=None):
+        self.device_path = device_path     # device file: prefix, device id and LAN peers (outside the database)
+        self.lan_state = {}                # per peer: next round time, last result (memory only)
+        self._lan_lock = threading.Lock()
+        self._folder_lock = threading.Lock()   # 5.11: one folder round at a time
+        self.folder_err = ""                   # last folder problem (empty when the last round worked)
+        self.folder_last = ""                  # when the last folder round worked
+        self.folder_stat = {"out": 0, "in": 0, "files": 0}
+        self._pruned_at = 0.0
+        self._disc_at = 0.0
+        self.pair = None                   # host side: open pairing window (key, expiry, tries, pending joins)
         self.c = conn
         self.lock = lock
         self.dev = device_id
@@ -329,6 +511,8 @@ class Engine:
         """Creates sync tables, uid columns, change triggers and the item-code triggers. Idempotent."""
         c = self.c
         c.executescript(SYSTEM_SCHEMA)
+        c.execute("INSERT OR IGNORE INTO sync_journal(op_id, origin, via, src, body, at) "
+                  "SELECT op_id, ?, 'local', '', body, at FROM sync_outbox", (self.dev,))   # 5.10 pending ops
         for t in ORDER:
             names = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
             if "uid" not in names:
@@ -526,6 +710,8 @@ class Engine:
         body = json.dumps(op, sort_keys=True, separators=(",", ":"))
         now = _iso_now()
         self.c.execute("INSERT INTO sync_outbox(op_id, body, at) VALUES(?,?,?)", (op["id"], body, now))
+        self.c.execute("INSERT OR IGNORE INTO sync_journal(op_id, origin, via, src, body, at) VALUES(?,?,?,?,?,?)",
+                       (op["id"], self.dev, "local", "", body, now))
         self.c.execute("INSERT OR IGNORE INTO sync_applied(op_id, at) VALUES(?,?)", (op["id"], now))
         if kind == "del":
             self._tomb_put(t, uid, hlc)
@@ -623,7 +809,7 @@ class Engine:
         return n
 
     # ------------------------------------------------------------------ remote ops -> local rows
-    def _apply_one(self, op):
+    def _apply_one(self, op, via="cloud", src=""):
         c = self.c
         op_id = op.get("id")
         if not op_id:
@@ -646,6 +832,9 @@ class Engine:
             else:
                 res = "bad"
             c.execute("INSERT OR IGNORE INTO sync_applied(op_id, at) VALUES(?,?)", (op_id, _iso_now()))
+            c.execute("INSERT OR IGNORE INTO sync_journal(op_id, origin, via, src, body, at) VALUES(?,?,?,?,?,?)",
+                      (op_id, str(op.get("dev") or ""), via, src,
+                       json.dumps(op, sort_keys=True, separators=(",", ":")), _iso_now()))
             c.execute("DELETE FROM sync_parked WHERE op_id=?", (op_id,))
             c.commit()
             return res
@@ -784,8 +973,11 @@ class Engine:
                                    "WHERE op_id=?", (op_id, op_id)).fetchone())
 
     def _prune(self):
-        cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=APPLIED_KEEP_DAYS))
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        cutoff = now_utc - datetime.timedelta(days=APPLIED_KEEP_DAYS)
         self.c.execute("DELETE FROM sync_applied WHERE at < ?", (cutoff.strftime("%Y-%m-%d %H:%M:%S"),))
+        jcut = now_utc - datetime.timedelta(days=JOURNAL_KEEP_DAYS)
+        self.c.execute("DELETE FROM sync_journal WHERE at < ?", (jcut.strftime("%Y-%m-%d %H:%M:%S"),))
 
     # ------------------------------------------------------------------ transport + cycle
     def ensure_transport(self, S):
@@ -872,18 +1064,26 @@ class Engine:
         return total
 
     def cycle(self):
-        """One round: local changes -> outbox, push, pull and apply. Only one round runs at a time."""
+        """One round: local changes -> outbox, push, pull and apply; then the shared folder. Only one round runs at a
+        time. A Firebase problem does not stop the folder part (and the other way round)."""
         if not self._cycle_lock.acquire(blocking=False):
             return False
         try:
-            with self.lock:
-                self.flush_local()
-                self._prune()
-                self.c.commit()
-            self.push()
-            self.pull()
-            with self.lock:
-                self.flush_local()
+            cloud_err = None
+            try:
+                with self.lock:
+                    self.flush_local()
+                    self._prune()
+                    self.c.commit()
+                self.push()
+                self.pull()
+                with self.lock:
+                    self.flush_local()
+            except Exception as e:  # noqa: BLE001 - the folder part still runs; the error is shown after it
+                cloud_err = e
+            self.cycle_folder()
+            if cloud_err is not None:
+                raise cloud_err
             self.errors = 0
             self.last_error = ""
             self.cycles += 1
@@ -896,9 +1096,117 @@ class Engine:
             if not self._on():
                 return False
             S = self._settings()
-        if self.ensure_transport(S) is None:
+        if self.ensure_transport(S) is None and not (S.get("sync_drive_dir") or "").strip():
             return False
         return self.cycle()
+
+    # ------------------------------------------------------------------ shared folder (5.11)
+    def cycle_folder(self):
+        """One round with the shared folder: this PC's own new changes go to its file there, and the other PCs' files
+        are read from where the last round stopped. Only whole lines are used. A problem is kept for the status line
+        and does not stop anything else. Returns (ops written, ops applied)."""
+        with self.lock:
+            if not self._on():
+                return (0, 0)
+            folder = (self._settings().get("sync_drive_dir") or "").strip()
+            store = self._meta("store_bound") or ""
+        if not folder or not store:
+            return (0, 0)
+        if not self._folder_lock.acquire(blocking=False):
+            return (0, 0)
+        try:
+            if not os.path.isdir(folder):
+                raise SyncError("shared folder nahi mila (%s)" % folder)
+            written = self._folder_out(folder, store)
+            applied, files = self._folder_in(folder, store)
+        except (OSError, SyncError) as e:
+            msg = "%s: %s" % (type(e).__name__, str(e)[:200])
+            if msg != self.folder_err:
+                self.log("folder: %s" % msg)
+            self.folder_err = msg
+            return (0, 0)
+        finally:
+            self._folder_lock.release()
+        self.folder_err = ""
+        self.folder_last = _iso_now()
+        self.folder_stat = {"out": written, "in": applied, "files": files}
+        return (written, applied)
+
+    def _folder_out(self, folder, store):
+        """Writes this PC's own changes (journal rows made here) that the folder does not have yet."""
+        path = os.path.join(folder, drive_name(store, self.dev))
+        with self.lock:
+            cur = int(self._meta("drive_out") or 0)
+        if cur and not os.path.exists(path):
+            cur = 0                         # our file was deleted: write every change we still have again
+        total = 0
+        while True:
+            with self.lock:
+                rows = self.c.execute("SELECT seq, body FROM sync_journal WHERE origin=? AND seq>? "
+                                      "ORDER BY seq LIMIT ?", (self.dev, cur, DRIVE_BATCH)).fetchall()
+            if not rows:
+                break
+            drive_append(path, "".join(r[1] + "\n" for r in rows).encode("utf-8"))
+            cur = rows[-1][0]
+            with self.lock:
+                self._set_meta("drive_out", str(cur))
+                self.c.commit()
+            total += len(rows)
+            if len(rows) < DRIVE_BATCH:
+                break
+        return total
+
+    def _folder_in(self, folder, store):
+        """Reads the other PCs' files of this store. Returns (ops applied now, files seen)."""
+        prefix = DRIVE_PREFIX + drive_safe(store) + "-"
+        applied, files = 0, 0
+        for name in sorted(os.listdir(folder)):
+            if not (name.startswith(prefix) and name.endswith(".jsonl")):
+                continue
+            dev = name[len(prefix):-len(".jsonl")]
+            if dev == self.dev or not DEV_RE.fullmatch(dev):
+                continue
+            files += 1
+            applied += self._folder_read(os.path.join(folder, name), name, dev)
+        with self.lock:
+            self._retry_parked()
+            self.c.commit()
+        return applied, files
+
+    def _folder_read(self, path, name, dev):
+        """New whole lines of one PC's file since the last round. A line still being written waits for the next round.
+        Ops already applied are skipped by their id, so a file read again does no harm."""
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return 0                        # not there (or Drive is still fetching it): next round
+        with self.lock:
+            off = int(self._meta("drive_off:" + name) or 0)
+            head = self._meta("drive_head:" + name) or ""
+        with open(path, "rb") as fh:
+            if off and (size < off or not _head_ok(fh, head)):
+                off = 0                     # file was cut or replaced: read it again from the start
+            fh.seek(off)
+            chunk = fh.read(min(max(size - off, 0), DRIVE_READ_MAX))
+            hl = min(size, DRIVE_HEAD)
+            fh.seek(0)
+            new_head = "%d:%s" % (hl, hashlib.sha256(fh.read(hl)).hexdigest())
+        last = chunk.rfind(b"\n")
+        ops, bad = _parse_lines(chunk[:last + 1]) if last >= 0 else ([], 0)
+        new_off = off + last + 1 if last >= 0 else off
+        fresh = 0
+        with self.lock:
+            for op in sorted(ops, key=lambda o: (str(o.get("hlc") or ""), str(o.get("id") or ""))):
+                if self._seen(op["id"]):
+                    continue
+                self._apply_one(op, via="folder", src=dev)
+                fresh += 1
+            self._set_meta("drive_off:" + name, str(new_off))
+            self._set_meta("drive_head:" + name, new_head)
+            self.c.commit()
+        if bad:
+            self.log("folder: %d line(s) in %s could not be read; skipped" % (bad, name))
+        return fresh
 
     def note_error(self, e):
         self.errors += 1
@@ -933,6 +1241,297 @@ class Engine:
         if not self._meta("store_bound"):
             self._set_meta("store_bound", store)
 
+    # ------------------------------------------------------------------ 5.11: same-Wi-Fi link (LAN)
+    def _peers(self):
+        return peers_of(self.device_path) if self.device_path else []
+
+    def _set_peers(self, peers):
+        if self.device_path:
+            update_device(self.device_path, lan_peers=peers)
+
+    def _my_name(self):
+        return self.prefix or self.dev[:8]
+
+    def _lan_ready(self):
+        """Caller holds the lock. LAN link works only between devices on sync, with a PC name and the same store."""
+        return self._on() and bool(self._meta("store_bound"))
+
+    def lan_status(self):
+        """No secrets: names, addresses and whether the last round worked."""
+        out = []
+        for p in self._peers():
+            st = self.lan_state.get(p["dev"], {})
+            out.append({"dev": p["dev"], "name": p.get("name", ""), "addr": p.get("addr", ""), "port": p.get("port", 0),
+                        "ok": bool(st.get("ok")), "last_ok": st.get("last_ok", ""), "err": st.get("err", "")})
+        return out
+
+    def unpair(self, dev):
+        self._set_peers([p for p in self._peers() if p["dev"] != dev])
+        self.lan_state.pop(dev, None)
+
+    def pair_open(self, code):
+        """Host side: the owner typed the 6-digit code here. The window stays open LAN_WINDOW_S seconds."""
+        if not re.fullmatch(r"\d{6}", str(code or "")):
+            raise PairRefused(400, "Pairing code 6 digit ka hona chahiye")
+        with self.lock:
+            if not self._lan_ready():
+                raise PairRefused(409, "Pehle is PC par sync on karein (Firebase ya folder se store ban jaye), phir pairing karein")
+        k = pair_key(code)          # PBKDF2 is slow: done outside the lock
+        with self.lock:
+            self.pair = {"k": k, "until": time.time() + LAN_WINDOW_S, "tries": 0, "pending": {}}
+        return LAN_WINDOW_S
+
+    def pair_hello(self, j, own_fp, own_port):
+        """Host, step 1: the joiner sends its name, a random nj and its store. The answer carries the host's MAC."""
+        nj = str(j.get("nj") or "")
+        dev_j = str(j.get("dev") or "")
+        if not re.fullmatch(r"[0-9a-f]{32}", nj) or not dev_j:
+            raise PairRefused(400, "Pairing ka message galat hai")
+        try:
+            port_j = int(j.get("port") or 0)
+        except (TypeError, ValueError):
+            port_j = 0
+        with self.lock:
+            pw = self.pair
+            if not pw or time.time() > pw["until"]:
+                self.pair = None
+                raise PairRefused(409, "Pairing band hai. Is PC par code daal kar 'Pairing shuru karein' dabayein.")
+            if pw["tries"] >= LAN_WINDOW_TRIES:
+                self.pair = None
+                raise PairRefused(429, "Bahut koshishein ho gayin. Is PC par dobara 'Pairing shuru karein' dabayein.")
+            pw["tries"] += 1
+            if not self._lan_ready():
+                raise PairRefused(409, "Is PC par sync on nahi hai")
+            if dev_j == self.dev:
+                raise PairRefused(400, "Ye wahi device hai")
+            store = self._meta("store_bound") or ""
+            if str(j.get("store") or "") != store:
+                raise PairRefused(409, "Dono devices ek hi store par sync hon, tab pair ho sakte hain")
+            nh = secrets.token_hex(16)
+            pw["pending"][nj] = {"nh": nh, "dev": dev_j, "name": str(j.get("name") or "")[:20], "port": port_j}
+            k = pw["k"]
+        return {"dev": self.dev, "name": self._my_name(), "store": store, "nh": nh, "port": own_port, "fp": own_fp,
+                "mac": mac_h_of(k, nj, nh, dev_j, self.dev, store, own_fp)}
+
+    def pair_finish(self, j, own_fp, remote_ip):
+        """Host, step 2: the joiner proves it has the code (MAC over its certificate too). Then both sides have the link."""
+        nj = str(j.get("nj") or "")
+        fp_j = str(j.get("fp") or "")
+        with self.lock:
+            pw = self.pair
+            if not pw or time.time() > pw["until"]:
+                self.pair = None
+                raise PairRefused(409, "Pairing band hai. Dobara shuru karein.")
+            p = pw["pending"].pop(nj, None)
+            if not p:
+                raise PairRefused(409, "Pairing ka step galat hai. Dobara shuru karein.")
+            want = mac_j_of(pw["k"], p["nh"], nj, p["dev"], self.dev, fp_j)
+            if not hmac.compare_digest(want, str(j.get("mac") or "")):
+                pw["tries"] += 1
+                raise PairRefused(403, "Code galat hai")
+            link = link_of(pw["k"], nj, p["nh"], p["dev"], self.dev, own_fp, fp_j)
+            peers = [x for x in self._peers() if x["dev"] != p["dev"]]
+            peers.append({"dev": p["dev"], "name": p["name"], "secret": link, "fp": fp_j, "addr": remote_ip,
+                          "port": p["port"], "store": self._meta("store_bound") or ""})
+            self._set_peers(peers)
+            self.pair = None
+        return {"ok": True, "name": self._my_name()}
+
+    def pair_join(self, addr, port, code, own_fp, own_port, timeout=8.0):
+        """Joiner: the owner typed the same code here and the host's address. Network work: call without the lock."""
+        if not re.fullmatch(r"\d{6}", str(code or "")):
+            raise PairRefused(400, "Pairing code 6 digit ka hona chahiye")
+        with self.lock:
+            if not self._lan_ready():
+                raise PairRefused(409, "Pehle is device par sync on karein (wahi store jo host ka hai)")
+            store = self._meta("store_bound") or ""
+        k = pair_key(code)
+        nj = secrets.token_hex(16)
+        fp1, st1, j1 = https_call(addr, port, "POST", "/api/sync/lan/pair",
+                                  {"step": 1, "dev": self.dev, "name": self._my_name(), "nj": nj, "store": store,
+                                   "port": own_port}, None, timeout)
+        if st1 != 200 or not isinstance(j1, dict) or "mac" not in j1:
+            raise PairRefused(409, "Host ne pairing qabool nahi ki: %s" % str((j1 or {}).get("error", ""))[:140])
+        fp_h = str(j1.get("fp") or "")
+        if not fp_h or fp1 != fp_h:
+            raise PairRefused(409, "Certificate mila nahi (network par koi aur device ho sakta hai)")
+        if not hmac.compare_digest(mac_h_of(k, nj, str(j1.get("nh")), self.dev, str(j1.get("dev")),
+                                            str(j1.get("store") or ""), fp_h), str(j1.get("mac"))):
+            raise PairRefused(403, "Code galat hai (ya ye dusra PC hai)")
+        if str(j1.get("store") or "") != store:
+            raise PairRefused(409, "Dono devices ka store alag hai")
+        mac_j = mac_j_of(k, str(j1.get("nh")), nj, self.dev, str(j1.get("dev")), own_fp)
+        fp2, st2, j2 = https_call(addr, port, "POST", "/api/sync/lan/pair",
+                                  {"step": 2, "nj": nj, "mac": mac_j, "fp": own_fp}, None, timeout, pin=fp_h)
+        if fp2 != fp_h:
+            raise PairRefused(409, "Certificate badal gaya (dobara koshish karein)")
+        if st2 != 200:
+            raise PairRefused(st2 if 400 <= st2 < 600 else 409, "Pairing nahi hui: %s" % str((j2 or {}).get("error", ""))[:140])
+        link = link_of(k, nj, str(j1.get("nh")), self.dev, str(j1.get("dev")), fp_h, own_fp)
+        dev_h = str(j1.get("dev"))
+        with self.lock:
+            peers = [x for x in self._peers() if x["dev"] != dev_h]
+            peers.append({"dev": dev_h, "name": str(j1.get("name") or "")[:20], "secret": link, "fp": fp_h,
+                          "addr": addr, "port": int(port), "store": store})
+            self._set_peers(peers)
+        return {"dev": dev_h, "name": str(j1.get("name") or "")}
+
+    def lan_check(self, method, target, dev, ts, sig, body):
+        """Server side: a signed request is from a paired device only if the signature matches its link secret."""
+        peer = None
+        for p in self._peers():
+            if p["dev"] == dev:
+                peer = p
+                break
+        if peer is None or not str(ts or "").isdigit():
+            return None
+        if abs(_now_ms() - int(ts)) > LAN_SKEW_MS:
+            return None
+        try:
+            want = lan_sign(peer["secret"], method, target, str(ts), body)
+        except ValueError:
+            return None
+        return peer if hmac.compare_digest(want, str(sig or "")) else None
+
+    def lan_pull(self, requester, after):
+        """Server side: journal entries after the caller's cursor, without the ones the caller sent us itself."""
+        with self.lock:
+            rows = self.c.execute("SELECT seq, body FROM sync_journal WHERE seq>? AND src<>? ORDER BY seq LIMIT ?",
+                                  (int(after), requester, LAN_PAGE)).fetchall()
+            top = self.c.execute("SELECT COALESCE(MAX(seq),0) FROM sync_journal").fetchone()[0]
+        return {"ops": [{"seq": r[0], "body": r[1]} for r in rows], "max": top}
+
+    def lan_apply(self, bodies, src):
+        """Ops from a paired device. New ones are applied like a pull, kept in the journal (other devices get them
+        through this PC) and put in the outbox (Firebase gets them once this device is online). Returns how many were new."""
+        fresh = []
+        with self.lock:
+            for b in bodies:
+                try:
+                    op = json.loads(b) if isinstance(b, str) else None
+                except ValueError:
+                    op = None
+                if not isinstance(op, dict) or not op.get("id") or self._seen(op["id"]):
+                    continue
+                fresh.append((op, b))
+        fresh.sort(key=lambda pair: (pair[0].get("hlc") or "", pair[0].get("id") or ""))
+        n = 0
+        for op, body in fresh:
+            with self.lock:
+                if self._seen(op["id"]):
+                    continue
+                self.c.execute("INSERT OR IGNORE INTO sync_outbox(op_id, body, at) VALUES(?,?,?)",
+                               (op["id"], body, _iso_now()))
+                self._apply_one(op, via="lan", src=src)
+                n += 1
+        return n
+
+    def lan_round(self, peer, timeout=3.0):
+        """Client side, one round with a paired device that answers: flush local changes, pull the peer's new journal
+        entries, push ours. Returns (ops received, ops sent). Raises SyncError when the peer does not answer."""
+        if not self._lan_lock.acquire(blocking=False):
+            return (0, 0)
+        try:
+            with self.lock:
+                if not self._lan_ready():
+                    return (0, 0)
+                self.flush_local()
+                self.c.commit()
+                pcur = int(self._meta("lan_pull:" + peer["dev"]) or 0)
+            got = 0
+            while True:
+                page = https_peer(peer, "GET", "/api/sync/lan/pull?after=%d" % pcur, None, self.dev, timeout)
+                ops = page.get("ops") or []
+                got += self.lan_apply([o.get("body") for o in ops], peer["dev"])
+                with self.lock:
+                    pcur = ops[-1]["seq"] if len(ops) >= LAN_PAGE else max(pcur, int(page.get("max") or 0))
+                    self._set_meta("lan_pull:" + peer["dev"], str(pcur))
+                    self.c.commit()
+                if len(ops) < LAN_PAGE:
+                    break
+            sent = 0
+            with self.lock:
+                scur = int(self._meta("lan_push:" + peer["dev"]) or 0)
+            while True:
+                with self.lock:
+                    rows = self.c.execute("SELECT seq, body FROM sync_journal WHERE seq>? AND src<>? ORDER BY seq LIMIT ?",
+                                          (scur, peer["dev"], LAN_PAGE)).fetchall()
+                    top = self.c.execute("SELECT COALESCE(MAX(seq),0) FROM sync_journal").fetchone()[0]
+                if rows:
+                    https_peer(peer, "POST", "/api/sync/lan/push", {"ops": [r[1] for r in rows]}, self.dev, timeout)
+                    sent += len(rows)
+                scur = rows[-1][0] if len(rows) >= LAN_PAGE else max(scur, top)
+                with self.lock:
+                    self._set_meta("lan_push:" + peer["dev"], str(scur))
+                    self.c.commit()
+                if len(rows) < LAN_PAGE:
+                    break
+            return (got, sent)
+        finally:
+            self._lan_lock.release()
+
+    def lan_tick(self, now=None, disc_ports=None, disc_targets=None):
+        """Server's LAN loop calls this every LAN_TICK seconds. Each due peer gets a round; a peer that does not answer
+        (other network, PC off) waits LAN_BACKOFF seconds before the next try. When a paired device cannot be reached
+        twice in a row (its address changed, e.g. after a router restart), a search finds it again on this Wi-Fi."""
+        now = time.time() if now is None else now
+        search = False
+        with self.lock:
+            if not self._lan_ready():
+                return 0
+            if now - self._pruned_at > 3600:
+                self._prune()
+                self.c.commit()
+                self._pruned_at = now
+        total = 0
+        for p in self._peers():
+            st = self.lan_state.setdefault(p["dev"], {"next": 0.0, "ok": False, "last_ok": "", "err": ""})
+            if now < st["next"]:
+                continue
+            try:
+                got, sent = self.lan_round(p)
+                st.update(ok=True, last_ok=_iso_now(), err="", next=now + LAN_TICK, fails=0)
+                total += got + sent
+            except Exception as e:  # noqa: BLE001 - ek peer ki galti dusre ko na roke
+                msg = "%s: %s" % (type(e).__name__, str(e)[:160])
+                if msg != st.get("err"):
+                    self.log("lan: %s (%s)" % (msg, p.get("name") or p["dev"][:8]))
+                st.update(ok=False, err=msg, next=now + LAN_BACKOFF)
+                if "lan:" in msg and "certificate" not in msg and "HTTP" not in msg:
+                    st["fails"] = st.get("fails", 0) + 1
+                    search = search or st["fails"] >= 2
+        if search and now - self._disc_at >= LAN_DISC_EVERY:
+            self._disc_at = now
+            self._lan_find(disc_ports or [LAN_DISC_PORT_DEFAULT], disc_targets or ["255.255.255.255"])
+        return total
+
+    def _lan_find(self, ports, targets):
+        """Searches the Wi-Fi for paired devices that moved. Only the address and port change; the pin still decides."""
+        try:
+            found = lan_discover(ports, targets)
+        except OSError:
+            return 0
+        moved = 0
+        with self.lock:
+            peers = self._peers()
+            for f in found:
+                for p in peers:
+                    if p["dev"] != f.get("dev"):
+                        continue
+                    try:
+                        newport = int(f.get("port") or 0)
+                    except (TypeError, ValueError):
+                        continue
+                    if newport and (p.get("addr") != f.get("addr") or int(p.get("port") or 0) != newport):
+                        p["addr"], p["port"] = str(f.get("addr")), newport
+                        moved += 1
+                        st = self.lan_state.setdefault(p["dev"], {"next": 0.0, "ok": False, "last_ok": "", "err": ""})
+                        st["next"] = 0.0
+                        self.log("lan: %s found again at %s:%d" % (p.get("name") or p["dev"][:8], p["addr"], newport))
+            if moved:
+                self._set_peers(peers)
+        return moved
+
     def status(self, S):
         with self.lock:
             outbox = self.c.execute("SELECT COUNT(*) FROM sync_outbox").fetchone()[0]
@@ -944,6 +1543,8 @@ class Engine:
             "prefix": self.prefix,
             "device": self.dev[:8],
             "store": S.get("sync_store") or "",
+            "project": S.get("sync_project") or "",
+            "api_key_set": bool(S.get("sync_api_key")),
             "store_bound": bound,
             "configured": bool(S.get("sync_project") and S.get("sync_api_key") and S.get("sync_store")),
             "signed_in": bool(S.get("sync_refresh")),
@@ -954,6 +1555,10 @@ class Engine:
             "last_pull": self.last_pull,
             "last_error": self.last_error,
             "cycles": self.cycles,
+            "lan": self.lan_status(),
+            "pair_open": bool(self.pair and time.time() <= self.pair["until"]),
+            "folder": dict({"dir": S.get("sync_drive_dir") or "", "err": self.folder_err,
+                            "last": self.folder_last}, **self.folder_stat),
         }
 
 
@@ -972,6 +1577,67 @@ def load_device(path):
         save_device(path, d)
     p = str(d.get("prefix") or "")
     return d["device_id"], (p.upper() if valid_prefix(p) else "")
+
+
+LAN_DISC_EVERY = max(1, int(os.environ.get("MEDSTORE_LAN_DISC_EVERY") or 30))   # seconds between searches
+LAN_DISC_MSG = b"MSDISC1"
+
+
+def lan_discover(ports, targets=("255.255.255.255",), wait=1.5):
+    """Ask every MedStore device on this Wi-Fi who is there. Returns [{dev, name, port, store, addr}]. A found device
+    only gets a new address; its certificate is still checked against the pin before anything is sent."""
+    found = {}
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.settimeout(0.3)
+        for t in targets:
+            for port in ports:
+                try:
+                    s.sendto(LAN_DISC_MSG, (t, int(port)))
+                except OSError:
+                    pass
+        end = time.time() + wait
+        while time.time() < end:
+            try:
+                data, addr = s.recvfrom(1024)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                j = json.loads(data.decode("utf-8"))
+            except ValueError:
+                continue
+            if isinstance(j, dict) and j.get("dev") and j.get("port"):
+                found[str(j["dev"])] = dict(j, addr=addr[0])
+    finally:
+        s.close()
+    return list(found.values())
+
+
+def read_device(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            d = json.load(fh)
+    except (OSError, ValueError):
+        d = {}
+    return d if isinstance(d, dict) else {}
+
+
+def update_device(path, **fields):
+    d = read_device(path)
+    d.update(fields)
+    save_device(path, d)
+
+
+def peers_of(path):
+    """Paired LAN devices: [{dev, name, secret, fp, addr, port, store}]. Secrets stay in this file, never in backups."""
+    out = []
+    for p in read_device(path).get("lan_peers") or []:
+        if isinstance(p, dict) and p.get("dev") and p.get("secret"):
+            out.append(p)
+    return out
 
 
 def save_device(path, d):

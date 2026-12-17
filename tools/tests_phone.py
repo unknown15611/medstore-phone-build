@@ -147,7 +147,8 @@ while not os.path.exists(ready):
     time.sleep(0.2)
 '''
         flag = os.path.join(tmp, "http_done.flag")
-        env = dict(os.environ, PYTHONPATH=PY, PYTHONDONTWRITEBYTECODE="1", MEDSTORE_TEST="1", T_DATA=dA)
+        # 5.13: licensing is OFF by default (free software); this phase turns the licence switch ON so the paid rule is still tested
+        env = dict(os.environ, PYTHONPATH=PY, PYTHONDONTWRITEBYTECODE="1", MEDSTORE_TEST="1", T_DATA=dA, MEDSTORE_LICENSE="1")
         srv = subprocess.Popen([sys.executable, "-B", "-c", http_code], env=env, cwd=tmp,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         first = []
@@ -207,7 +208,7 @@ while not os.path.exists(ready):
             s, body = req(port2, key2, "GET", "/api/s3/status", token=tok)
             check("PC S3 endpoint blocked on phone", s == 404, str(s))
             s, body = req(port2, key2, "GET", "/api/data/backup", token=tok)
-            check("Excel/DB export refused on trial (paid rule kept)", s == 402 and b"paid" in body, str(s))
+            check("Excel/DB export refused on trial with licence ON (paid rule kept)", s == 402 and b"paid" in body, str(s))
         finally:
             open(flag, "w").close()
             srv.wait(timeout=60)

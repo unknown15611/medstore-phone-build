@@ -14,7 +14,7 @@ concurrency:
 
 jobs:
   apk:
-    name: Debug APK for MedStore 5.10
+    name: APK for MedStore 5.10 (versionCode 60000 + run number)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -60,14 +60,41 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Build debug APK
-        working-directory: MedStorePhone
-        run: gradle --no-daemon --stacktrace assembleDebug
+      - name: Signing key and version code (5.13)
+        env:
+          KEYSTORE_B64: ${{ secrets.MEDSTORE_KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.MEDSTORE_KEYSTORE_PASS }}
+          KEY_ALIAS: ${{ secrets.MEDSTORE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.MEDSTORE_KEY_PASS }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/medstore-release.jks"
+            {
+              echo "MEDSTORE_KEYSTORE=$RUNNER_TEMP/medstore-release.jks"
+              echo "MEDSTORE_KEYSTORE_PASS=$KEYSTORE_PASS"
+              echo "MEDSTORE_KEY_ALIAS=$KEY_ALIAS"
+              echo "MEDSTORE_KEY_PASS=$KEY_PASS"
+            } >> "$GITHUB_ENV"
+            echo "Release key found: this APK can update an installed copy signed with the same key."
+          else
+            echo "::warning::MEDSTORE_KEYSTORE_B64 secret is missing. This APK is debug-signed, so an installed copy cannot be updated over it."
+          fi
+          echo "MEDSTORE_VERSION_CODE=$((60000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
+          echo "MEDSTORE_VERSION_NAME=5.10.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
 
-      - name: Upload test APK
+      - name: Build APK
+        working-directory: MedStorePhone
+        run: |
+          if [ -n "$MEDSTORE_KEYSTORE" ]; then
+            gradle --no-daemon --stacktrace assembleRelease
+          else
+            gradle --no-daemon --stacktrace assembleDebug
+          fi
+
+      - name: Upload APK
         uses: actions/upload-artifact@v5
         with:
-          name: MedStore-5.10-test-apk
-          path: MedStorePhone/app/build/outputs/apk/debug/app-debug.apk
+          name: MedStore-phone-apk
+          path: MedStorePhone/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
           retention-days: 30

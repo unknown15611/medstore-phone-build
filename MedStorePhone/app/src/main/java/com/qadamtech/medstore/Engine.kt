@@ -11,6 +11,15 @@ import java.util.TimeZone
 /** Thin wrapper around the Python engine (android_main.py and phone_backup.py). Every path passes the
  *  time zone, so the engine has the right clock whichever process starts it first. */
 object Engine {
+    /** 5.11: the app came to the front (true) or went to the background (false). Sync and the same-Wi-Fi link follow it. */
+    fun appActive(on: Boolean) {
+        try {
+            Python.getInstance().getModule("android_main").callAttr("app_active", on)
+        } catch (e: Exception) {
+            // Python engine not running yet: nothing to switch
+        }
+    }
+
     fun dataDir(ctx: Context): String =
         File(ctx.filesDir, "medstore").apply { mkdirs() }.absolutePath
 
@@ -36,7 +45,7 @@ object Engine {
     /** Starts the local web server (once) and returns JSON with port, key and version. */
     fun start(ctx: Context): JSONObject {
         val raw = Python.getInstance().getModule("android_main")
-            .callAttr("start", dataDir(ctx), machineId(ctx), tzString())
+            .callAttr("start", dataDir(ctx), machineId(ctx), tzString(), BuildConfig.VERSION_CODE)
             .toString()
         return JSONObject(raw)
     }

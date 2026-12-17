@@ -12,17 +12,31 @@ android {
         applicationId 'com.qadamtech.medstore'
         minSdk 24
         targetSdk 35
-        versionCode 60001
-        versionName '5.10.0'
+        versionCode (System.getenv("MEDSTORE_VERSION_CODE") ?: "60001").toInteger()
+        versionName (System.getenv("MEDSTORE_VERSION_NAME") ?: '5.10.0')
         ndk {
             // One APK covers 64-bit and 32-bit phones. Add 'x86_64' only for an emulator build.
             abiFilters 'arm64-v8a', 'armeabi-v7a'
         }
     }
 
+    signingConfigs {
+        release {
+            if (System.getenv("MEDSTORE_KEYSTORE")) {
+                storeFile file(System.getenv("MEDSTORE_KEYSTORE"))
+                storePassword System.getenv("MEDSTORE_KEYSTORE_PASS")
+                keyAlias System.getenv("MEDSTORE_KEY_ALIAS")
+                keyPassword System.getenv("MEDSTORE_KEY_PASS")
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
+            if (System.getenv("MEDSTORE_KEYSTORE")) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 

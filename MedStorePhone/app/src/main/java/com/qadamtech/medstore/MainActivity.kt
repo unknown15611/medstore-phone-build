@@ -94,13 +94,16 @@ class MainActivity : ComponentActivity() {
         })
         BackupManager.schedule(this)
         startEngine()
-        if (!BackupManager.prefs(this).getBoolean(KEY_FIRST_DONE, false)) {
-            askFirstRun()
-        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        io.execute { Engine.appActive(true) }     // 5.11: app open: sync round soon, same-Wi-Fi link on
     }
 
     override fun onStop() {
         super.onStop()
+        io.execute { Engine.appActive(false) }    // 5.11: app in background: no sync (owner's choice)
         if (BackupManager.treeUri(this) != null) BackupManager.backupSoon(this)
     }
 
@@ -351,7 +354,13 @@ class MainActivity : ComponentActivity() {
         return true
     }
 
-    private fun backupNow() {
+    /** 5.13: the web menu (there is no action bar any more) asks for the backup folder. */
+    fun chooseBackupFolder() {
+        restoreMode = false
+        treeLauncher.launch(null)
+    }
+
+    fun backupNow() {
         if (BackupManager.treeUri(this) == null) {
             toast("Pehle 'Backup folder chunein' dabayein")
             return
@@ -368,7 +377,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startRestoreFlow() {
+    fun startRestoreFlow() {
         if (BackupManager.treeUri(this) == null) {
             restoreMode = true
             treeLauncher.launch(null)
@@ -427,28 +436,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun askFirstRun() {
-        AlertDialog.Builder(this)
-            .setTitle(R.string.first_run_title)
-            .setMessage(R.string.first_run_message)
-            .setPositiveButton(R.string.first_run_restore) { _, _ ->
-                markFirstRunDone()
-                startRestoreFlow()
-            }
-            .setNegativeButton(R.string.first_run_new) { _, _ -> markFirstRunDone() }
-            .setCancelable(false)
-            .show()
-    }
-
-    private fun markFirstRunDone() {
-        BackupManager.prefs(this).edit().putBoolean(KEY_FIRST_DONE, true).apply()
-    }
-
     private fun toast(msg: String, long: Boolean = false) {
         Toast.makeText(this, msg, if (long) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
     }
 
-    companion object {
-        private const val KEY_FIRST_DONE = "first_run_done"
-    }
 }

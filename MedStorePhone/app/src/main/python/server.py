@@ -324,7 +324,7 @@ except sqlite3.OperationalError:
 # Install sync off ho to bhi chalta hai (sirf dirty mark karta hai), isliye ye hamesha chalta hai.
 SYNC_DEVICE_PATH = os.path.join(DATA, "sync_device.json")
 _sync_dev, _sync_prefix = medsync.load_device(SYNC_DEVICE_PATH)
-SYNC = medsync.Engine(CONN, LOCK, _sync_dev, _sync_prefix, log=lambda m: print(m, file=sys.stderr))
+SYNC = medsync.Engine(CONN, LOCK, _sync_dev, _sync_prefix, log=lambda m: print(m, file=sys.stderr), device_path=SYNC_DEVICE_PATH)
 SYNC.install()
 # Bills jo is PC par bani (ya sync se pehle ki) unka origin is PC ki id: FBR, audit aur sync sirf apne bills par.
 CONN.execute("UPDATE bills SET origin=? WHERE COALESCE(origin,'')=''", (SYNC.dev,))
@@ -3118,6 +3118,11 @@ def _put_raw(k, v):
     x("INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)", (k, v))
 
 
+# 5.13: the software is free for everyone for now. Trial, unlock code, expiry and the register stay in the code;
+# MEDSTORE_LICENSE=1 turns them back on (later the owner's admin panel can do that for each copy).
+LICENSE_ON = os.environ.get("MEDSTORE_LICENSE") == "1"
+
+
 def lic_status():
     LIC._EMAIL[0] = (_get_raw("license_email") or "").strip().lower()
     st = LIC.status(_get_raw, _put_raw)
@@ -3128,6 +3133,9 @@ def lic_status():
         st["vendor"] = json.load(open(os.path.join(BASE, "vendor_info.json"), encoding="utf-8"))
     except (OSError, ValueError):
         st["vendor"] = {}
+    if not LICENSE_ON:   # free software: full mode, no trial, expiry or register
+        st.update(state="licensed", mode="full", reason="", expires=None, days_left=None, free=True)
+        st["register"] = {"enabled": False, "last": ""}
     return st
 
 
@@ -5822,6 +5830,13 @@ def hl_remaining(mr):
 def hl_ui(method, path, qs, body, u):
     """MedStore ke apne users ke liye (login zaroori)."""
     S = settings()
+    if path == "/api/hl/newkey" and method == "POST":   # 5.12: hospital software ke liye naya link key (sirf admin); purani key khud band ho jati hai
+        if not u or u.get("role") != "admin":
+            raise ApiError(403, "Sirf admin naya link key bana sakta hai")
+        key = secrets.token_urlsafe(24)
+        x("INSERT OR REPLACE INTO settings(k,v) VALUES('hospital_key',?)", (key,))
+        audit(u["username"], "hospital_key", "naya link key banaya gaya")
+        return {"ok": True, "key": key}
     if path == "/api/hl/config" and method == "GET":
         pend = q("SELECT COUNT(DISTINCT mr) n, COALESCE(SUM(amount-cleared),0) t FROM ml_lines WHERE amount-cleared>0.005", one=True)
         ob = q("SELECT state, COUNT(*) n FROM hl_outbox GROUP BY state")
@@ -6796,6 +6811,7 @@ def api(method, path, qs, body, u):
         tok = secrets.token_hex(24)
         SESS[tok] = r["id"]
         audit(r["username"], "login")
+        sync_kick("login")         # 5.11: login par away sync (5 min mein ek dafa)
         if r["role"] == "admin":   # 5.8: admin password se backup folder ki key banti hai (sirf memory mein)
             bk_unlock(body.get("password") or "")
         return {"token": tok, "user": public_user(r)}
@@ -10332,6 +10348,20 @@ class H(BaseHTTPRequestHandler):
         u["_lan"] = request_is_lan(self.client_address[0], self.headers)   # 5.9: is request ke liye; save nahi hota
         return u
 
+    def _lan(self, method, raw):
+        """5.11: device-to-device requests. Only over TLS (the HTTPS port); the app login is not used here."""
+        import ssl as _ssl
+        if not isinstance(self.connection, _ssl.SSLSocket):
+            return self._send(403, {"error": "LAN sync sirf HTTPS par chalta hai"})
+        url = urlparse(self.path)
+        try:
+            status, data = lan_route(method, url.path, parse_qs(url.query), raw, self.headers, self.client_address[0], self.path)
+        except medsync.PairRefused as e:
+            status, data = e.status, {"error": str(e)}
+        except medsync.SyncError as e:
+            status, data = 502, {"error": str(e)}
+        return self._send(status, data)
+
     def _handle(self, method):
         REQ.dev = self.headers.get("X-Device", "")
         REQ.owner_key = self.headers.get("X-Owner-Key", "")
@@ -10343,6 +10373,12 @@ class H(BaseHTTPRequestHandler):
         try:
             url = urlparse(self.path)
             path, qs = url.path, parse_qs(url.query)
+            if path.startswith("/api/sync/lan/"):      # 5.11: PC-se-PC / phone-se-PC (same Wi-Fi), login ke bina
+                raw = b""
+                if method == "POST":
+                    n = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(n) if n else b""
+                return self._lan(method, raw)
             body = {}
             if method == "POST":
                 n = int(self.headers.get("Content-Length") or 0)
@@ -10574,7 +10610,7 @@ def https_context():
     cf, kf, ipf = os.path.join(DATA, "https_cert.pem"), os.path.join(DATA, "https_key.pem"), os.path.join(DATA, "https_cert.ip")
     ip = lan_ip()
     try:
-        same = os.path.exists(cf) and os.path.exists(kf) and open(ipf).read().strip() == ip
+        same = os.path.exists(cf) and os.path.exists(kf)     # 5.11: IP badalne par cert nahi badalta (peers pin karte hain)
     except OSError:
         same = False
     if not same:
@@ -10650,14 +10686,51 @@ def sync_identity_base():
     return os.environ.get("MEDSTORE_IDENTITY_BASE") or "https://identitytoolkit.googleapis.com/v1"
 
 
+# 5.11 schedule: app khulne par, login par (5 min mein ek dafa) aur phir har 20 minute. Real-time sirf same Wi-Fi par (LAN).
+SYNC_PERIOD = max(5, int(os.environ.get("MEDSTORE_SYNC_EVERY") or 1200))       # away sync, seconds (test mein chhota)
+SYNC_LOGIN_GAP = max(0, int(os.environ.get("MEDSTORE_SYNC_LOGIN_GAP") or 300))  # login par dobara sync ke beech gap
+SYNC_STATE = {"due": 0.0, "last": 0.0, "active": True, "reason": ""}
+SYNC_WAKE = threading.Event()
+
+
+def sync_kick(reason):
+    """App khulne par ("open") ya login par ("login", SYNC_LOGIN_GAP se pehle nahi) away sync jaldi chalta hai."""
+    now_ = time.time()
+    if reason == "login" and now_ - SYNC_STATE["last"] < SYNC_LOGIN_GAP:
+        return False
+    SYNC_STATE["due"], SYNC_STATE["reason"] = now_, reason
+    SYNC_WAKE.set()
+    return True
+
+
+def set_sync_active(on):
+    """Phone: app background mein jaye to sync ruk jata hai; foreground par chalu. PC par hamesha on."""
+    SYNC_STATE["active"] = bool(on)
+    if on:
+        sync_kick("open")
+
+
 def sync_loop():
-    """Background: sync on ho to har MEDSTORE_SYNC_EVERY second (default 15) ek round. Internet band ho to ruk jata hai."""
-    every = max(5, int(os.environ.get("MEDSTORE_SYNC_EVERY") or 15))
+    """Away sync: app khulte hi (20 second baad), phir har SYNC_PERIOD second. Login aur 'Abhi sync' ise jaldi chalate hain.
+    Internet band ho to ruk jata hai; local kaam (billing) par koi asar nahi."""
+    SYNC_STATE["due"] = time.time() + min(20, SYNC_PERIOD)     # app khula: pehla round 20 second baad
     while True:
-        time.sleep(every)
+        SYNC_WAKE.wait(5)
+        SYNC_WAKE.clear()
+        now_ = time.time()
+        if not SYNC_STATE["active"] or now_ < SYNC_STATE["due"]:
+            continue
         try:
             if cut_off_for(sync_fs_base()):
+                SYNC_STATE["due"] = now_ + 5
                 continue
+            with LOCK:
+                on = SYNC._on()
+            if not on:                  # sync band: timer nahi chalta; on hote hi (sync_kick "on") round chalega
+                SYNC_STATE["due"] = now_ + 5
+                continue
+            SYNC_STATE["due"] = now_ + SYNC_PERIOD
+            SYNC_STATE["last"] = now_
             SYNC.cycle_if_on()
         except Exception as e:  # noqa: BLE001 - network ya DB ki koi galti loop ko na roke
             SYNC.note_error(e)
@@ -10668,6 +10741,10 @@ def sync_status_payload():
         S = SYNC._settings()
     st = SYNC.status(S)
     st["internet_cutoff"] = cutoff_on()
+    st["lan_addr"] = ("https://%s:%d" % (lan_ip(), HTTPS_ACTIVE[0])) if HTTPS_ACTIVE[0] else ""
+    st["schedule"] = {"period_s": SYNC_PERIOD, "login_gap_s": SYNC_LOGIN_GAP, "active": SYNC_STATE["active"],
+                      "reason": SYNC_STATE["reason"],
+                      "next_in_s": max(0, int(SYNC_STATE["due"] - time.time())) if SYNC_STATE["due"] else 0}
     return st
 
 
@@ -10683,7 +10760,7 @@ def sync_config(body, u):
                 if SYNC._meta("store_bound"):
                     raise ApiError(400, "Store chal raha hai, is PC ka naam ab nahi badal sakte")
                 SYNC.set_device(p)
-                medsync.save_device(SYNC_DEVICE_PATH, {"device_id": SYNC.dev, "prefix": p})
+                medsync.update_device(SYNC_DEVICE_PATH, device_id=SYNC.dev, prefix=p)
                 CONN.commit()
                 changed.append("prefix")
         if "project" in body:
@@ -10705,6 +10782,21 @@ def sync_config(body, u):
                     raise ApiError(400, "Firebase Web API key galat lagti hai")
                 x("INSERT OR REPLACE INTO settings(k,v) VALUES('sync_api_key',?)", (v,))
                 changed.append("api_key")
+        if "drive_dir" in body:
+            # 5.11: Google Drive folder (PC par path). Khali = folder band. Likhne ki ijazat ek chhoti file se dekhte hain.
+            v = str(body.get("drive_dir") or "").strip().strip('"')
+            if v:
+                if not os.path.isdir(v):
+                    raise ApiError(400, "Ye folder nahi mila. Google Drive wala folder ka poora path likhein (PC par).")
+                probe = os.path.join(v, ".medstore-probe-%s" % secrets.token_hex(4))
+                try:
+                    with open(probe, "w", encoding="utf-8") as fh:
+                        fh.write("ok")
+                    os.remove(probe)
+                except OSError:
+                    raise ApiError(400, "Is folder mein likhne ki ijazat nahi mili. Folder ka access dekhein.")
+            x("INSERT OR REPLACE INTO settings(k,v) VALUES('sync_drive_dir',?)", (v,))
+            changed.append("drive_dir")
         if "on" in body:
             want = body.get("on") in (True, 1, "1", "true")
             if want:
@@ -10736,6 +10828,7 @@ def sync_config(body, u):
                 SYNC.resume()
                 SYNC.flush_local()      # is PC ka sara data outbox mein (shadow se farq dekh kar); phir cycle chalta hai
                 changed.append("on")
+                sync_kick("on")         # sync abhi on hua: pehla round jaldi (5 second ke andar)
             else:
                 x("INSERT OR REPLACE INTO settings(k,v) VALUES('sync_on','0')")
                 changed.append("off")
@@ -10793,6 +10886,112 @@ def g_sync_callback(code, pend):
     return "Google jur gaya (%s). Ab Settings > Live sync mein sync on karein. Ye tab band kar dein." % email
 
 
+LAN_FP = [None]
+
+
+def lan_own_fp():
+    """sha256 of this PC's HTTPS certificate (DER). Paired devices pin it. The certificate does not change with the IP."""
+    if LAN_FP[0] is None:
+        try:
+            import ssl as _ssl
+            with open(os.path.join(DATA, "https_cert.pem"), encoding="utf-8") as fh:
+                LAN_FP[0] = hashlib.sha256(_ssl.PEM_cert_to_DER_cert(fh.read())).hexdigest()
+        except (OSError, ValueError):
+            return ""
+    return LAN_FP[0]
+
+
+def lan_route(method, path, qs, raw, headers, remote_ip, target):
+    """5.11: device-to-device. Pairing needs the 6-digit code (no login). Pull and push need the link signature,
+    which covers the exact request target and the body bytes. Returns (HTTP status, reply)."""
+    if method == "POST" and path == "/api/sync/lan/pair":
+        try:
+            j = json.loads(raw.decode("utf-8") or "{}")
+        except ValueError:
+            return 400, {"error": "Pairing ka message galat hai"}
+        if not isinstance(j, dict):
+            return 400, {"error": "Pairing ka message galat hai"}
+        step = str(j.get("step"))
+        if step == "1":
+            return 200, SYNC.pair_hello(j, lan_own_fp(), HTTPS_ACTIVE[0] or 0)
+        if step == "2":
+            return 200, SYNC.pair_finish(j, lan_own_fp(), remote_ip)
+        return 400, {"error": "Pairing ka step galat hai"}
+    if path in ("/api/sync/lan/pull", "/api/sync/lan/push"):
+        peer = SYNC.lan_check(method, target, headers.get("X-MS-Dev", ""), headers.get("X-MS-Ts", ""),
+                              headers.get("X-MS-Sig", ""), raw)
+        if peer is None:
+            return 403, {"error": "Ye device is PC se paired nahi hai (ya signature galat hai)"}
+        if path == "/api/sync/lan/pull":
+            try:
+                after = int((qs.get("after") or ["0"])[0] or 0)
+            except ValueError:
+                after = 0
+            return 200, SYNC.lan_pull(peer["dev"], after)
+        try:
+            j = json.loads(raw.decode("utf-8") or "{}")
+        except ValueError:
+            return 400, {"error": "galat data"}
+        ops = j.get("ops") if isinstance(j, dict) else None
+        if not isinstance(ops, list):
+            return 400, {"error": "galat data"}
+        return 200, {"ok": True, "new": SYNC.lan_apply([o for o in ops if isinstance(o, str)], peer["dev"])}
+    return 404, {"error": "Ye rasta nahi mila"}
+
+
+LAN_DISC_PORT = int(os.environ.get("MEDSTORE_LAN_DISC_PORT") or (PORT + 365))       # "kaun hai" ka UDP port
+LAN_DISC_PORTS = [int(x) for x in (os.environ.get("MEDSTORE_LAN_DISC_PORTS") or str(LAN_DISC_PORT)).split(",")
+                  if x.strip().isdigit()]
+LAN_DISC_TARGETS = [x.strip() for x in (os.environ.get("MEDSTORE_LAN_DISC_TARGETS") or "255.255.255.255").split(",")
+                    if x.strip()]
+
+
+def lan_loop():
+    """5.11: same-Wi-Fi link. Har LAN_TICK second: jo paired device jawab de usse round; na de to LAN_BACKOFF baad.
+    Do dafa na mile to Wi-Fi par dhoondhta hai (address badal gaya ho). Internet cutoff ka LAN par asar nahi.
+    Phone par app background mein ho to ruk jata hai."""
+    while True:
+        time.sleep(medsync.LAN_TICK)
+        if not SYNC_STATE["active"]:
+            continue
+        try:
+            SYNC.lan_tick(disc_ports=LAN_DISC_PORTS, disc_targets=LAN_DISC_TARGETS)
+        except Exception as e:  # noqa: BLE001 - LAN ki koi galti loop ko na roke
+            SYNC.note_error(e)
+
+
+def lan_disc_loop():
+    """5.11: answers 'who is there' on this Wi-Fi, only while sync is on. The reply has name, device id and HTTPS
+    port, no secret. A device that moved is found this way; the certificate pin still decides what is trusted."""
+    try:
+        us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        us.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        us.bind(("0.0.0.0", LAN_DISC_PORT))
+    except OSError as e:
+        print("LAN search shuru nahi hui (port %d): %s" % (LAN_DISC_PORT, e))
+        return
+    while True:
+        try:
+            data, addr = us.recvfrom(256)
+        except OSError:
+            time.sleep(1)
+            continue
+        if data != medsync.LAN_DISC_MSG:
+            continue
+        with LOCK:      # database ko sirf LOCK ke andar chhuein (baqi server ki tarah)
+            on = SYNC._on()
+            store = SYNC._meta("store_bound") or ""
+            name = SYNC._my_name()
+        if not on:
+            continue
+        reply = json.dumps({"dev": SYNC.dev, "name": name, "port": HTTPS_ACTIVE[0] or 0,
+                            "store": store}).encode("utf-8")
+        try:
+            us.sendto(reply, addr)
+        except OSError:
+            pass
+
+
 def sync_api(method, path, body, u):
     need_admin(u)
     if path == "/api/sync/status" and method == "GET":
@@ -10803,11 +11002,44 @@ def sync_api(method, path, body, u):
         return g_sync_start(u)
     if path == "/api/sync/now" and method == "POST":
         net_guard(sync_fs_base())
+        SYNC_STATE["last"] = time.time()             # ye round ho gaya: agla 20 minute baad (login gap bhi isi se)
+        SYNC_STATE["due"] = time.time() + SYNC_PERIOD
         with unlocked():            # ek round internet par chalta hai: baqi app (billing) is dauran nahi ruki rehti
             try:
                 SYNC.cycle_if_on()
             except Exception as e:  # noqa: BLE001 - net band ho to error status mein dikhta hai, 500 nahi
                 SYNC.note_error(e)
+        return sync_status_payload()
+    if path == "/api/sync/pair/open" and method == "POST":
+        try:
+            secs = SYNC.pair_open(str(body.get("code") or "").strip())
+        except medsync.PairRefused as e:
+            raise ApiError(e.status, str(e))
+        audit(u["username"], "sync_pair_open", "")
+        st = sync_status_payload()
+        st["open_s"] = secs
+        return st
+    if path == "/api/sync/pair/join" and method == "POST":
+        addr = str(body.get("addr") or "").strip()
+        try:
+            port = int(body.get("port") or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if not re.fullmatch(r"[A-Za-z0-9.-]{3,255}", addr) or not (1 <= port <= 65535):
+            raise ApiError(400, "Host ka address aur port likhein (jaise 192.168.1.10 aur 8443)")
+        try:
+            with unlocked():     # network par host ka jawab aane tak app khuli rahe
+                res = SYNC.pair_join(addr, port, str(body.get("code") or "").strip(), lan_own_fp(), HTTPS_ACTIVE[0] or 0)
+        except medsync.PairRefused as e:
+            raise ApiError(e.status, str(e))
+        except medsync.SyncError as e:
+            raise ApiError(502, "Host tak nahi pahunch saka (%s). Address, port aur same Wi-Fi dekhein." % e)
+        audit(u["username"], "sync_pair_join", res.get("name", ""))
+        return sync_status_payload()
+    if path == "/api/sync/pair/remove" and method == "POST":
+        dev = str(body.get("dev") or "")
+        SYNC.unpair(dev)
+        audit(u["username"], "sync_pair_remove", dev[:8])
         return sync_status_payload()
     raise ApiError(404, "Ye sync ka rasta nahi mila")
 
@@ -10833,10 +11065,13 @@ if __name__ == "__main__":
     fbr_recover_start()
     threading.Thread(target=fbr_loop, daemon=True).start()
     threading.Thread(target=vpush_loop, daemon=True).start()
-    threading.Thread(target=sync_loop, daemon=True).start()    # live sync (5.8): sync on ho to har 15 second (MEDSTORE_SYNC_EVERY)
+    threading.Thread(target=sync_loop, daemon=True).start()    # 5.11: app khulne par, login par, phir har 20 minute (MEDSTORE_SYNC_EVERY)
+    threading.Thread(target=lan_loop, daemon=True).start()     # 5.11: same Wi-Fi par har 5 second (paired device jawab de)
     links_restart()   # 5.9: scanner TCP / COM settings se (server kholne se pehle)
     srv = ThreadingHTTPServer((os.environ.get("MEDSTORE_BIND", "0.0.0.0"), PORT), H)
     HPORT = start_https()
+    if HPORT:
+        threading.Thread(target=lan_disc_loop, daemon=True).start()   # 5.11: Wi-Fi par dhoondhne ka jawab
     print("=" * 56)
     print(" Medical Store Software chal raha hai")
     print(" Is PC par:        http://localhost:%d" % PORT)
