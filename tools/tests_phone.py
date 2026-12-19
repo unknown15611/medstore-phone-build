@@ -12,7 +12,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 MOB = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # holds MedStorePhone/, phone_src/, tools/
 PY = os.path.join(MOB, "MedStorePhone", "app", "src", "main", "python")
@@ -60,6 +64,39 @@ def req(port, key, method, path, body=None, token=None, cookie=True):
     return r.status, raw
 
 
+GCID = "1234567890-testweb.apps.googleusercontent.com"  # a test Web client ID, not a real one
+
+
+class _FakeTokenInfo(BaseHTTPRequestHandler):
+    """Stands in for Google's token check (tokeninfo) in the tests: no network."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        tok = (parse_qs(urlparse(self.path).query).get("id_token") or [""])[0]
+        now = int(time.time())
+        ok = {"aud": GCID, "iss": "accounts.google.com", "exp": str(now + 600),
+              "email": "store.owner@example.com", "email_verified": "true"}
+        cases = {
+            "ok.tok.en": ok,
+            "other.tok.en": dict(ok, aud="someone-else.apps.googleusercontent.com"),
+            "old.tok.en": dict(ok, exp=str(now - 60)),
+            "stranger.tok.en": dict(ok, email="stranger@example.com"),
+        }
+        info = cases.get(tok)
+        if info is None:
+            self.send_response(400)
+            self.end_headers()
+            return
+        raw = json.dumps(info).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
 PHASE_A = r'''
 import json, os, sys, hashlib
 import android_main, phone_backup, license
@@ -78,6 +115,40 @@ out["machine_home_file"] = os.path.exists(os.path.join(os.environ["T_DATA"], ".m
 out["tz"] = os.environ.get("TZ")
 print("JSON" + json.dumps(out))
 '''
+
+
+RESTART_CODE = r'''
+import json, os, time
+import android_main
+info = json.loads(android_main.start(os.environ["T_DATA"], "MACH-A", "PKT-5", 0, os.environ.get("T_GCID", "")))
+print("PORT " + str(info["port"]) + " " + info["key"], flush=True)
+while not os.path.exists(os.environ["T_FLAG"]):
+    time.sleep(0.2)
+'''
+
+
+def app_start_again(tmp, data_dir, flag_name):
+    """5.15: start the app again on the same data folder, in its own process, the way the app starts it.
+    Returns (process, port, key, flag file); writing the flag file lets the process end (see app_stop)."""
+    flag = os.path.join(tmp, flag_name)
+    env = dict(os.environ, PYTHONPATH=PY, PYTHONDONTWRITEBYTECODE="1", MEDSTORE_TEST="1", T_DATA=data_dir,
+               MEDSTORE_LICENSE="1", T_GCID=GCID, T_FLAG=flag)
+    p = subprocess.Popen([sys.executable, "-B", "-c", RESTART_CODE], env=env, cwd=tmp,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    for ln in iter(p.stdout.readline, ""):
+        w = ln.split()
+        if len(w) >= 3 and w[0] == "PORT":
+            return p, int(w[1]), w[2], flag
+    p.kill()
+    return p, None, None, flag
+
+
+def app_stop(p, flag):
+    open(flag, "w").close()
+    try:
+        p.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        p.kill()
 
 
 def main():
@@ -140,15 +211,19 @@ def main():
         http_code = r'''
 import json, os, sys, time
 import android_main, phone_backup
-info = json.loads(android_main.start(os.environ["T_DATA"], "MACH-A", "PKT-5"))
+info = json.loads(android_main.start(os.environ["T_DATA"], "MACH-A", "PKT-5", 0, os.environ.get("T_GCID", "")))
 print("PORT " + str(info["port"]) + " " + info["key"], flush=True)
 ready = os.path.join(os.environ["T_DATA"], "..", "http_done.flag")
 while not os.path.exists(ready):
     time.sleep(0.2)
 '''
+        tokinfo = ThreadingHTTPServer(("127.0.0.1", 0), _FakeTokenInfo)
+        threading.Thread(target=tokinfo.serve_forever, daemon=True).start()
+        tokinfo_base = "http://127.0.0.1:%d/tokeninfo" % tokinfo.server_address[1]
         flag = os.path.join(tmp, "http_done.flag")
         # 5.13: licensing is OFF by default (free software); this phase turns the licence switch ON so the paid rule is still tested
-        env = dict(os.environ, PYTHONPATH=PY, PYTHONDONTWRITEBYTECODE="1", MEDSTORE_TEST="1", T_DATA=dA, MEDSTORE_LICENSE="1")
+        env = dict(os.environ, PYTHONPATH=PY, PYTHONDONTWRITEBYTECODE="1", MEDSTORE_TEST="1", T_DATA=dA, MEDSTORE_LICENSE="1",
+                   T_GCID=GCID, MEDSTORE_TOKENINFO_BASE=tokinfo_base)
         srv = subprocess.Popen([sys.executable, "-B", "-c", http_code], env=env, cwd=tmp,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         first = []
@@ -176,6 +251,22 @@ while not os.path.exists(ready):
             check("first-login account setup (new password and email)", s == 200, str(s) + " " + body[:120].decode("utf-8", "replace"))
             s, body = req(port2, key2, "GET", "/api/me", token=tok)
             check("/api/me as admin", s == 200 and b"admin" in body, str(s))
+            # 5.14: Google login on the phone: the same check as the PC (the fake token check above answers)
+            s, body = req(port2, key2, "POST", "/api/phone/google_login", {})
+            check("phone Google login: no token refused", s == 400, str(s))
+            s, body = req(port2, key2, "POST", "/api/phone/google_login", {"credential": "other.tok.en"})
+            check("phone Google login: token for another app refused", s == 401, str(s))
+            s, body = req(port2, key2, "POST", "/api/phone/google_login", {"credential": "old.tok.en"})
+            check("phone Google login: old token refused", s == 401, str(s))
+            s, body = req(port2, key2, "POST", "/api/phone/google_login", {"credential": "stranger.tok.en"})
+            check("phone Google login: email with no software user refused", s == 403, str(s))
+            s, body = req(port2, key2, "POST", "/api/phone/google_login", {"credential": "ok.tok.en"})
+            gl = json.loads(body.decode()) if s == 200 else {}
+            check("phone Google login: owner's Google email gets a session", s == 200 and bool(gl.get("token")), str(s))
+            s, body = req(port2, key2, "GET", "/api/me", token=gl.get("token"))
+            check("phone Google session is the owner's admin account", s == 200 and b"admin" in body, str(s))
+            s, body = req(port2, key2, "POST", "/api/google/login_gis", {"credential": "ok.tok.en"})
+            check("PC Google route still blocked on phone", s == 404, str(s))
             # 5.9: payments (JazzCash / EasyPaisa, hisaab, locker) phone engine par bhi chalte hain; tap routes nahi hain
             s, body = req(port2, key2, "GET", "/api/pay/config", token=tok)
             check("payments on phone: config route answers (admin)", s == 200, str(s))
@@ -212,6 +303,48 @@ while not os.path.exists(ready):
         finally:
             open(flag, "w").close()
             srv.wait(timeout=60)
+            tokinfo.shutdown()
+        # 5.15: the login is kept when the app is closed and opened again. The app keeps its login in the browser
+        # storage, which is tied to the address (port included), so the app must open on the same port each time,
+        # and the server keeps the login in its session file (the token itself is never saved, only its hash).
+        if not tok:
+            check("login kept after app restart (no login token from the HTTP checks)", False, "no token")
+        else:
+            p_r1, port_r1, key_r1, fl_r1 = app_start_again(tmp, dA, "restart1.flag")
+            try:
+                s, body = req(port_r1, key_r1, "GET", "/api/me", token=tok) if port_r1 else (0, b"")
+                check("login kept after the app is closed and opened again", s == 200 and b"admin" in body, str(s))
+                check("app opens on the same address again (port 8642)", port2 == port_r1 == 8642,
+                      "%s then %s" % (port2, port_r1))
+                if gl.get("token"):
+                    s, body = req(port_r1, key_r1, "GET", "/api/me", token=gl.get("token")) if port_r1 else (0, b"")
+                    check("Google login kept after app restart", s == 200 and b"admin" in body, str(s))
+                s, body = req(port_r1, key_r1, "POST", "/api/logout", {}, token=tok) if port_r1 else (0, b"")
+                s2, body2 = req(port_r1, key_r1, "GET", "/api/me", token=tok) if port_r1 else (0, b"")
+                check("logout ends the login on the server at once", s == 200 and s2 == 401, "%s %s" % (s, s2))
+            finally:
+                app_stop(p_r1, fl_r1)
+            p_r2, port_r2, key_r2, fl_r2 = app_start_again(tmp, dA, "restart2.flag")
+            try:
+                s, body = req(port_r2, key_r2, "GET", "/api/me", token=tok) if port_r2 else (0, b"")
+                check("after logout, an app restart does not bring the login back", s == 401, str(s))
+            finally:
+                app_stop(p_r2, fl_r2)
+        # 5.14: a build with no Web client ID must say that Google login is off (its own data folder, no HTTP)
+        dG = os.path.join(tmp, "dataG")
+        os.makedirs(dG, exist_ok=True)
+        gcode = r'''
+import json, os
+import android_main
+s = android_main.engine(os.environ["T_DATA"], "MACH-G", "PKT-5")
+code, out = android_main.google_login(s, {"credential": "ok.tok.en"})
+print("G " + json.dumps({"code": code, "out": out}))
+'''
+        rc, so, se = run_py(gcode, {"T_DATA": dG}, tmp)
+        glines = [l for l in so.splitlines() if l.startswith("G ")]
+        gl2 = json.loads(glines[0][2:]) if glines else {}
+        check("phone Google login is off when the APK has no Web client ID",
+              gl2.get("code") == 400 and "abhi set" in json.dumps(gl2.get("out")), json.dumps(gl2) + " " + se[-300:])
         # data files for the backup test
         os.makedirs(os.path.join(dA, "invoices", "2026"), exist_ok=True)
         open(os.path.join(dA, "medphoto", "7.jpg"), "wb").write(b"\xff\xd8photo7")

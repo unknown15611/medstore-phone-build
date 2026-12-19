@@ -14,6 +14,8 @@ android {
         targetSdk 35
         versionCode(Integer.parseInt(System.getenv("MEDSTORE_VERSION_CODE") ?: "60001"))
         versionName(System.getenv("MEDSTORE_VERSION_NAME") ?: "5.10.0")
+        // 5.14: Web client ID for Google sign-in on the phone. It is public (not a secret). Empty = Google login off.
+        buildConfigField 'String', 'GOOGLE_WEB_CLIENT_ID', '"' + (System.getenv("MEDSTORE_GOOGLE_WEB_CLIENT_ID") ?: "") + '"'
         ndk {
             // One APK covers 64-bit and 32-bit phones. Add 'x86_64' only for an emulator build.
             abiFilters 'arm64-v8a', 'armeabi-v7a'
@@ -66,4 +68,9 @@ dependencies {
     implementation 'androidx.activity:activity-ktx:1.9.2'
     implementation 'androidx.work:work-runtime-ktx:2.9.1'
     implementation 'androidx.documentfile:documentfile:1.0.1'
+    // 5.14: Google sign-in on the phone (Credential Manager, Google ID token)
+    implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.8.7'
+    implementation 'androidx.credentials:credentials:1.3.0'
+    implementation 'androidx.credentials:credentials-play-services-auth:1.3.0'
+    implementation 'com.google.android.libraries.identity.googleid:googleid:1.1.1'
 }

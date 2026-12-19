@@ -111,7 +111,7 @@
     });
   }
   // ---- 4. Live sync card (5.11): the phone joins a PC by address and code, but it does not open a pairing code
-  //         (it has no HTTPS server for other devices) and it has no Google Drive folder (the PC does that part).
+  //         (it has no HTTPS server for other devices). Its Google Drive folder is chosen in the block added at the end (5.16).
   function syncPhoneNotes() {
     var f = document.getElementById('sy_drive');
     if (f && f.parentNode && f.parentNode.style.display !== 'none') f.parentNode.style.display = 'none';
@@ -293,7 +293,7 @@
       '<div style="font-weight:700;font-size:16px">Backup</div>' +
       '<div id="phbk_state" style="color:#555;margin-top:4px"></div>' +
       '<button id="phbk_now" style="' + BTN + '">Abhi backup karein</button>' +
-      '<button id="phbk_folder" style="' + BTN + '">Backup folder chunein</button>' +
+      '<button id="phbk_folder" style="' + BTN + '">Backup folder chunein (Google Drive folder bhi)</button>' +
       '<button id="phbk_restore" style="' + BTN + '">Purana backup wapas lein</button>' +
       '<button id="phbk_close" style="' + BTN + ';text-align:center;color:#b42318">Band karein</button>' +
       '</div>';
@@ -327,4 +327,152 @@
   }
   ensure();
   new MutationObserver(ensure).observe(document.body, { childList: true, subtree: true });
+})();
+
+/* 5.14 (phone app only): "Google se login" on the phone login screen. The page's own Google button does not work
+ * inside the Android WebView, so this button asks Android for a Google account (Credential Manager). The app
+ * returns a Google ID token; /api/phone/google_login checks it the same way as the PC does. The button shows only
+ * when this APK was built with a Web client ID. Nothing here runs in a plain browser. */
+(function () {
+  'use strict';
+  var BTN = 'display:block;width:100%;box-sizing:border-box;margin-top:10px;padding:11px;border-radius:10px;' +
+    'border:1px solid #7c858e;background:#fff;color:#1b1f23;font:inherit;font-weight:700;cursor:pointer';
+  var busy = false;
+
+  function say(text, bad) {
+    var m = document.getElementById('phgg_msg');
+    if (!m) return;
+    m.textContent = text;
+    m.style.color = bad ? '#b42318' : '#1a7f37';
+  }
+  function setBusy(on) {
+    busy = on;
+    var b = document.getElementById('phgg');
+    if (b) b.disabled = on;
+  }
+  function post(url, data) {
+    return fetch(url, {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data || {})
+    }).then(function (r) {
+      return r.json().then(function (j) { return { ok: r.ok, body: j || {} }; }, function () { return { ok: r.ok, body: {} }; });
+    }).catch(function () { return { ok: false, body: { error: 'Network nahi mila. Dobara try karein.' } }; });
+  }
+
+  // Called by the Android app with JSON: {"ok":true,"credential":"..."} or {"ok":false,"error":"..."}
+  window.medstoreGoogleResult = function (raw) {
+    var r = {};
+    try { r = JSON.parse(raw) || {}; } catch (e) { r = {}; }
+    if (!r.ok || !r.credential) {
+      setBusy(false);
+      say(r.error === 'not_configured' ? 'Google login is phone par set nahi hai.'
+        : 'Google login nahi hua ya band kar diya gaya. Dobara try karein.', true);
+      return;
+    }
+    post('/api/phone/google_login', { credential: r.credential }).then(function (x) {
+      if (x.ok && x.body.token) {
+        try { localStorage.setItem('tok', x.body.token); } catch (e) { setBusy(false); say('Login save nahi ho saka.', true); return; }
+        location.reload();
+        return;
+      }
+      setBusy(false);
+      say(x.body.error || 'Google login nahi hua.', true);
+    });
+  };
+
+  function addButton() {
+    var n = window.MedStoreNative;
+    if (!n || typeof n.googleSignIn !== 'function' || typeof n.googleConfigured !== 'function') return;
+    var lb = document.getElementById('lb');   // the login button of the login screen
+    if (!lb || document.getElementById('phgg')) return;
+    if (!n.googleConfigured()) return;
+    var b = document.createElement('button');
+    b.id = 'phgg';
+    b.type = 'button';
+    b.textContent = 'Google se login';
+    b.style.cssText = BTN;
+    var m = document.createElement('div');
+    m.id = 'phgg_msg';
+    m.style.cssText = 'min-height:18px;margin-top:6px;font-size:14px;font-weight:600';
+    b.onclick = function () {
+      if (busy) return;
+      setBusy(true);
+      say('Google account chunein...');
+      try { n.googleSignIn(); } catch (e) { setBusy(false); say('Google login is phone par abhi nahi chal sakta.', true); }
+    };
+    lb.parentNode.insertBefore(b, lb.nextSibling);
+    lb.parentNode.insertBefore(m, b.nextSibling);
+  }
+  new MutationObserver(addButton).observe(document.body, { childList: true, subtree: true });
+  addButton();
+})();
+
+/* 5.16 (phone app only): Google Drive folder for live sync. The owner picks one folder in Android's folder picker; this
+ * phone copies its store's sync files in and out of it (DriveSync.kt), and so do the other devices of the store.
+ * The PC keeps its own Drive folder path (Settings > Live sync). Shown above the Live sync buttons. */
+(function () {
+  'use strict';
+  var N = window.MedStoreNative || null;
+  if (!N || typeof N.chooseSyncFolder !== 'function' || typeof N.syncFolderNow !== 'function') return;
+  var waiting = false;
+  var waitTimer = 0;
+
+  function $(id) { return document.getElementById(id); }
+  function say(text) { var m = $('dfold_msg'); if (m) m.textContent = text || ''; }
+  function wait(text) {
+    waiting = true;
+    clearTimeout(waitTimer);
+    waitTimer = setTimeout(function () { waiting = false; }, 120000);   // never stuck on a "please wait" text
+    say(text);
+  }
+  function info() {
+    try { return JSON.parse(N.syncFolderInfo() || '{}') || {}; } catch (e) { return {}; }
+  }
+  // Shows the folder name; returns the info, or null when the block is not on the page
+  function showName() {
+    var name = $('dfold_name');
+    if (!name) return null;
+    var i = info();
+    name.textContent = i.set ? 'Folder: ' + (i.name || '(naam nahi mila)') : 'Abhi koi Drive folder nahi chuna gaya';
+    return i;
+  }
+  function refresh() {
+    var i = showName();
+    if (i && !waiting) say(i.status ? i.status + (i.at ? ' (' + i.at + ')' : '') : '');
+  }
+  // The Android app calls this after a folder change or a sync round, with the message to show
+  window.medstoreDriveResult = function (msg) {
+    waiting = false;
+    clearTimeout(waitTimer);
+    say(String(msg || ''));
+    showName();
+  };
+
+  function ensure() {
+    if ($('dfold')) return;
+    var save = $('sy_save');   // the Live sync button row: "Save karein", "Sync on karein", ...
+    if (!save || !save.parentNode || !save.parentNode.parentNode) return;
+    var box = document.createElement('div');
+    box.id = 'dfold';
+    box.className = 'fld';
+    box.style.marginTop = '8px';
+    box.innerHTML =
+      '<label>Google Drive folder (is store ke sab devices ke liye ek hi folder)</label>' +
+      '<div id="dfold_name" style="font-weight:700;margin:4px 0"></div>' +
+      '<div class="muted">Upar "Is device ka naam" aur "Store ka naam" likh kar "Save karein" dabayein, phir folder chunein. ' +
+      'Har device par wahi store ka naam aur wahi Drive folder chunein. Phir "Sync on karein" dabayein.</div>' +
+      '<div class="row" style="margin-top:6px">' +
+      '<button class="btn" id="dfold_pick">Drive folder chunein</button> ' +
+      '<button class="btn" id="dfold_now">Abhi sync karein</button> ' +
+      '<button class="btn" id="dfold_clear">Folder hatayein</button></div>' +
+      '<div id="dfold_msg" class="muted" style="margin-top:6px;min-height:18px"></div>';
+    save.parentNode.parentNode.insertBefore(box, save.parentNode);
+    $('dfold_pick').onclick = function () { wait('Folder chunein...'); N.chooseSyncFolder(); };
+    $('dfold_now').onclick = function () { wait('Sync ho raha hai, intezar karein...'); N.syncFolderNow(); };
+    $('dfold_clear').onclick = function () { wait('Folder hata raha hai...'); N.clearSyncFolder(); };
+    refresh();
+  }
+  new MutationObserver(ensure).observe(document.body, { childList: true, subtree: true });
+  setInterval(refresh, 20000);
+  ensure();
 })();

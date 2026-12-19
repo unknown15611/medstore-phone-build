@@ -6,6 +6,7 @@
 - Does NOT start the PC-only loops: local/Drive/S3 backup loops (the app backs up to a folder),
   update loop (updates come as a new APK), cloudflared tunnel, folder scanner, hospital link, demo.
 - 5.13: first-start store choice (new store / backup / link to a PC) and the app update (new APK).
+- 5.14: Google login on the phone, with the same check as the PC (Google token, client ID, software user email).
 """
 import hashlib
 import hmac
@@ -63,7 +64,9 @@ def engine(data_dir, machine_id, tz=""):
             time.tzset()
         except (AttributeError, OSError):
             pass
+    _STATE["data_dir"] = data_dir
     import server  # the MedStore 5.8 engine (phone copy)
+    server.PHONE_APP = True  # 5.16: sync_config ignores a typed Drive folder path on the phone
 
     def restart_soon():  # replaces the PC version, which ends the process with os._exit
         server.CONN.commit()
@@ -139,6 +142,26 @@ def store_setup(s, body):
             s.audit("setup", "store_pc_link", pc_name)
         return 200, {"ok": 1, "pc": pc_name}
     return 400, {"error": "Setup ka tareeqa (mode) galat hai"}
+
+
+def _google_gis_client_id():
+    """5.14: the Web client ID this APK was built with. Empty = Google login is not set up in this build."""
+    return _STATE.get("google_cid") or ""
+
+
+def google_login(s, body):
+    """5.14: Google login on the phone. The Android account picker gives the app a Google ID token, and the app
+    sends it here. The check is the PC's own (server.g_login_gis): Google's token check, this APK's client ID,
+    expiry, a verified email, and a software user with that email. The answer is the same session token that the
+    password login gives. No Google secret and no website domain are needed."""
+    if not _google_gis_client_id():
+        return 400, {"error": "Google login is phone par abhi set nahi hai. Software dene wale se rabta karein."}
+    with s.LOCK:  # g_login_gis expects the request lock held (it releases it during the Google check)
+        try:
+            out = s.g_login_gis(body.get("credential"))
+        except s.ApiError as e:
+            return e.code, {"error": e.msg}
+    return 200, out
 
 
 def _safe_apk_url(u):
@@ -242,16 +265,34 @@ def app_update_fetch():
     return 200, {"ok": 1, "path": final, "size": size}
 
 
-def start(data_dir, machine_id, tz="", version_code=0):
+LOCAL_PORT = 8642  # 5.15: the same address on every app start. The WebView keeps the saved login (localStorage) per
+                   # address, port included, so a random port made the app ask for the login again on every start.
+
+
+def _local_server(handler):
+    """The app's own web server on 127.0.0.1: the fixed port first; if another program already uses it, a free port
+    (then the saved login is asked once). The app key (mkey cookie) is still checked on every request."""
+    for port in (LOCAL_PORT, 0):
+        try:
+            return ThreadingHTTPServer(("127.0.0.1", port), handler)
+        except OSError:
+            continue
+    raise OSError("127.0.0.1 par koi port khali nahi")
+
+
+def start(data_dir, machine_id, tz="", version_code=0, google_client_id=""):
     """Start the local web server (once) and the background loops the phone needs.
     version_code is this APK's versionCode (BuildConfig.VERSION_CODE); the app update check compares it.
+    google_client_id is this APK's Web client ID (BuildConfig.GOOGLE_WEB_CLIENT_ID); empty = no Google login.
     Returns JSON: port and key for the WebView, and the app version."""
     s = engine(data_dir, machine_id, tz)
     _STATE["data_dir"] = data_dir
     _STATE["vcode"] = int(version_code or 0)
+    _STATE["google_cid"] = str(google_client_id or "").strip()
+    s.g_gis_client_id = _google_gis_client_id  # 5.14: the PC's Google check uses this APK's own Web client ID
     if "httpd" not in _STATE:
         key = secrets.token_urlsafe(24)
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(s))
+        httpd = _local_server(make_handler(s))
         _STATE.update(key=key, httpd=httpd, port=httpd.server_address[1])
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
         for loop in (s.vpush_loop, s.fbr_loop, s.register_loop, s.sync_loop, s.lan_loop, s.invoice_worker_loop):   # 5.8: live sync + queued invoice photos; 5.11: same Wi-Fi link
@@ -266,6 +307,59 @@ def app_active(on):
     if s is not None:
         s.set_sync_active(bool(on))
     return True
+
+
+DRIVE_MIRROR = "drive_mirror"  # 5.16: the app's own copy of the chosen Google Drive folder (Android gives Python no path into Drive)
+
+
+def drive_mirror_dir():
+    d = os.path.join(_STATE["data_dir"], DRIVE_MIRROR)
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def drive_folder_set(on):
+    """5.16: the Android side says the Drive folder was chosen (on) or removed (off). The folder the engine uses is always
+    the mirror copy in the app's own folder, so no other path on the phone can be set here."""
+    s = _STATE["server"]
+    value = drive_mirror_dir() if on else ""
+    with s.LOCK:
+        s.x("INSERT OR REPLACE INTO settings(k,v) VALUES('sync_drive_dir',?)", (value,))
+    return json.dumps({"ok": 1, "dir": value})
+
+
+def drive_folder_info():
+    """5.16: what the Android side copies: the mirror folder (dir), the store's file prefix in the Drive folder, and this
+    phone's own files (copied out to Drive). Before sync is on, the store name saved in Settings is used, so the other
+    devices' files can be copied in first (the join check in server.sync_on_folder reads them)."""
+    s = _STATE["server"]
+    with s.LOCK:
+        store = s.SYNC._meta("store_bound") or ""
+        if not store:   # not bound yet: the store name saved in Settings decides which files are copied in
+            store = (s.SYNC._settings().get("sync_store") or "").strip()
+        dev = s.SYNC.dev
+    m = s.medsync
+    info = {"dir": drive_mirror_dir(), "prefix": "", "own": []}
+    if m.valid_store(store):
+        info["prefix"] = m.DRIVE_PREFIX + m.drive_safe(store) + "-"
+        info["own"] = [m.drive_name(store, dev), m.drive_cat_name(store, dev)]
+    return json.dumps(info)
+
+
+def drive_folder_round():
+    """5.16: one sync round now, run by the Android side after it has copied the Drive folder in (the same as the PC's
+    'Abhi sync karein'). Returns JSON: ok, on (sync is on for this store), and the folder status (last round, files in and
+    out, any error)."""
+    s = _STATE.get("server")
+    if s is None:
+        return json.dumps({"ok": 0, "error": "Software abhi shuru nahi hua"})
+    try:
+        s.SYNC.cycle_if_on()
+    except Exception as e:  # noqa: BLE001 - a folder error goes into the status, not back to Android as an exception
+        s.SYNC.note_error(e)
+    with s.LOCK:
+        on = bool(s.SYNC._on())
+    return json.dumps({"ok": 1, "on": on, "folder": s.sync_status_payload().get("folder") or {}})
 
 
 def _key_ok(cookie_header):
@@ -295,6 +389,8 @@ def make_handler(server):
                 return self._store(method, path)
             if path in ("/api/app/update", "/api/app/update/fetch"):  # 5.13: app update
                 return self._app_update(method, path)
+            if path == "/api/phone/google_login":  # 5.14: Google login on the phone
+                return self._google(method)
             if path.startswith(BLOCKED_PREFIXES):
                 return self._send(404, {"error": "Phone app mein yeh function nahi hai"})
             return super()._handle(method)
@@ -326,6 +422,15 @@ def make_handler(server):
                 code, out = app_update_fetch()
                 return self._send(code, out)
             return self._send(405, {"error": "Ye kaam is tareeqe se nahi hota"})
+
+        def _google(self, method):
+            if method != "POST":
+                return self._send(405, {"error": "Ye kaam is tareeqe se nahi hota"})
+            body = self._body()
+            if body is None:
+                return self._send(400, {"error": "Data sahi nahi hai"})
+            code, out = google_login(_STATE["server"], body)
+            return self._send(code, out)
 
         def _ui_prefs(self, method):
             s = _STATE["server"]

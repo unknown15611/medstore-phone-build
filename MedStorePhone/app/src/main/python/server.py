@@ -29,7 +29,80 @@ DB_PATH = os.path.join(DATA, "pharmacy.db")
 STATIC = os.path.join(BASE, "static")
 PORT = int(os.environ.get("PORT", "8080"))
 LOCK = threading.RLock()
-SESS = {}
+# 5.15: logins survive a restart. SESS maps sha256(token) -> {"uid", "seen"} and is saved to sessions.json
+# (the token itself is never saved). A login unused for 30 days ends; each use refreshes it.
+SESS_FILE = os.path.join(DATA, "sessions.json")
+SESS_IDLE = 30 * 86400
+SESS_LOCK = threading.RLock()
+
+
+def _tok_key(tok):
+    return hashlib.sha256(str(tok or "").encode("utf-8")).hexdigest()
+
+
+def sess_save():
+    """Logins disk par likhte hain (token ki jagah uska hash). Pehle temp file, phir replace: adhoori file nahi banti."""
+    tmp = SESS_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"v": 1, "sessions": SESS}, f)
+        try:
+            os.chmod(tmp, 0o600)   # sirf is user ko padh sakta hai (Windows par asar nahi karta)
+        except OSError:
+            pass
+        os.replace(tmp, SESS_FILE)
+    except OSError as e:
+        print("logins save nahi hue:", e)
+
+
+def sess_load():
+    """Restart par saved logins wapas lete hain. File na ho ya kharab ho to khali (ek dafa dobara login)."""
+    try:
+        with open(SESS_FILE, encoding="utf-8") as f:
+            raw = (json.load(f) or {}).get("sessions") or {}
+        now = time.time()
+        return {k: v for k, v in raw.items()
+                if isinstance(v, dict) and v.get("uid") and now - float(v.get("seen") or 0) <= SESS_IDLE}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+SESS = sess_load()
+
+
+def sess_add(tok, uid):
+    with SESS_LOCK:
+        SESS[_tok_key(tok)] = {"uid": int(uid), "seen": time.time()}
+        sess_save()
+
+
+def sess_uid(tok):
+    """Token ka user id, ya None (login nahi, ya 30 din se istemal nahi hua)."""
+    if not tok:
+        return None
+    k = _tok_key(tok)
+    with SESS_LOCK:
+        v = SESS.get(k)
+        if not v:
+            return None
+        now = time.time()
+        if now - float(v.get("seen") or 0) > SESS_IDLE:
+            del SESS[k]
+            sess_save()
+            return None
+        if now - float(v.get("seen") or 0) > 300:   # istemal par time refresh; har request par file nahi likhi jaati
+            v["seen"] = now
+            sess_save()
+        return v.get("uid")
+
+
+def sess_drop(tok):
+    """Logout: is token ka login khatam."""
+    if not tok:
+        return
+    with SESS_LOCK:
+        if SESS.pop(_tok_key(tok), None) is not None:
+            sess_save()
 
 ALL_PERMS = ["bill", "view_all_bills", "cancel_bill", "edit_payment", "see_profit", "see_cost", "stock",
              "suppliers", "invoices", "doctors", "reports", "users", "settings", "audit", "staff"]
@@ -5208,6 +5281,72 @@ def _cat_map():
     return _CAT["map"]
 
 
+CAT_SHARE_FIELDS = ("name", "generic", "form", "strip", "box")   # 5.16: only these master fields go to the Drive folder
+
+
+def _cat_file():
+    """The store's own catalog file: {"at": when it was imported here, "items": [...]}. Empty when there is none."""
+    try:
+        data = json.load(open(CAT_LOCAL_FILE, encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"at": "", "items": []}
+    return data if isinstance(data, dict) else {"at": "", "items": []}
+
+
+def _cat_clean(items):
+    out = []
+    for it in items or []:
+        if isinstance(it, dict) and str(it.get("name") or "").strip():
+            out.append({k: it.get(k, "") for k in CAT_SHARE_FIELDS})
+    return out[:CAT_LOCAL_MAX]
+
+
+def cat_folder_round(folder, store):
+    """5.16: the store's catalog through the Drive folder, like the sales sync files. A catalog imported on this device
+    is written to this device's own file once per import. The newest catalog of another device is taken when it is
+    newer than this device's own (newest import wins). Only name, generic, form, strip and box are written."""
+    own = medsync.drive_cat_name(store, SYNC.dev)
+    mine = _cat_file()
+    at = str(mine.get("at") or "")
+    with LOCK:
+        seen = SYNC._meta("cat_seen") or ""
+    if at and at != seen:                       # imported here since the last round: publish it
+        path = os.path.join(folder, own)
+        tmp = path + ".part"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"at": at, "items": _cat_clean(mine.get("items"))}, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+        with LOCK:
+            SYNC._set_meta("cat_seen", at)
+            CONN.commit()
+        return
+    prefix = medsync.DRIVE_PREFIX + medsync.drive_safe(store) + "-catalog-"
+    best = None
+    for name in sorted(os.listdir(folder)):
+        if not (name.startswith(prefix) and name.endswith(".json")) or name == own:
+            continue
+        try:
+            with open(os.path.join(folder, name), encoding="utf-8") as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(d, dict) and str(d.get("at") or "") and (best is None or str(d["at"]) > str(best["at"])):
+            best = d
+    if best is None or str(best["at"]) <= at:
+        return
+    tmp = CAT_LOCAL_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({"at": str(best["at"]), "items": _cat_clean(best.get("items"))}, fh, ensure_ascii=False)
+    os.replace(tmp, CAT_LOCAL_FILE)
+    with LOCK:
+        SYNC._set_meta("cat_seen", str(best["at"]))
+        CONN.commit()
+    _CAT["map"] = None
+
+
+SYNC.folder_hook = lambda folder, store: cat_folder_round(folder, store)
+
+
 def catalog_find(name):
     key = cat_key(name)
     if not key:
@@ -5476,8 +5615,12 @@ def set_password(uid, pw, must_change=0):
 
 
 def drop_sessions(uid):
-    for tk in [k for k, v in SESS.items() if v == uid]:
-        del SESS[tk]
+    with SESS_LOCK:
+        gone = [k for k, v in SESS.items() if v.get("uid") == uid]
+        for k in gone:
+            del SESS[k]
+        if gone:
+            sess_save()
 
 
 def setup_account(u, d):
@@ -5498,8 +5641,7 @@ def setup_account(u, d):
     audit(uname, "account_setup", "pehli login par username/password/email set kiya")
     if uname != "demo":
         x("UPDATE users SET active=0 WHERE username='demo'")
-        for tk in [k for k, v in SESS.items() if v == (q("SELECT id FROM users WHERE username='demo'", one=True) or {}).get("id")]:
-            del SESS[tk]
+        drop_sessions((q("SELECT id FROM users WHERE username='demo'", one=True) or {}).get("id"))
     # pehli setup par demo data khud lag jaye (user Settings se khud hata sakta hai)
     try:
         if u["role"] == "admin" and not q("SELECT 1 FROM medicines LIMIT 1") and not q("SELECT 1 FROM bills LIMIT 1") \
@@ -5538,7 +5680,7 @@ def demo_login():
     except Exception as e:
         print("demo data:", e)
     tok = secrets.token_hex(24)
-    SESS[tok] = r["id"]
+    sess_add(tok, r["id"])
     audit("demo", "login")
     return {"token": tok, "user": public_user(r), "days_left": lic_status().get("days_left")}
 
@@ -6809,12 +6951,15 @@ def api(method, path, qs, body, u):
         FAILS.pop(uname, None)
         check_device(r)
         tok = secrets.token_hex(24)
-        SESS[tok] = r["id"]
+        sess_add(tok, r["id"])
         audit(r["username"], "login")
         sync_kick("login")         # 5.11: login par away sync (5 min mein ek dafa)
         if r["role"] == "admin":   # 5.8: admin password se backup folder ki key banti hai (sirf memory mein)
             bk_unlock(body.get("password") or "")
         return {"token": tok, "user": public_user(r)}
+    if path == "/api/logout" and method == "POST":     # 5.15: browser se logout par server par bhi login khatam
+        sess_drop(getattr(REQ, "tok", ""))
+        return {"ok": True}
     if path == "/api/google/login_start" and method == "POST":
         return g_login_start()
     if path == "/api/google/login_finish" and method == "POST":
@@ -9478,7 +9623,7 @@ def g_login_finish(ticket):
         raise ApiError(401, "User maujood nahi")
     check_device(r)
     tok = secrets.token_hex(24)
-    SESS[tok] = r["id"]
+    sess_add(tok, r["id"])
     audit(r["username"], "login", "google")
     return {"token": tok, "user": public_user(r)}
 
@@ -9546,7 +9691,7 @@ def g_login_gis(credential):
         raise ApiError(403, "Is Google email (%s) ka koi user software mein nahi. Pehle software ke account mein ye email likhwayein (Users ya Password badlein mein)." % email)
     check_device(r)
     tok = secrets.token_hex(24)
-    SESS[tok] = r["id"]
+    sess_add(tok, r["id"])
     audit(r["username"], "login", "google_local")
     return {"token": tok, "user": public_user(r)}
 
@@ -10338,7 +10483,8 @@ class H(BaseHTTPRequestHandler):
             for part in self.headers.get("Cookie", "").split(";"):
                 if part.strip().startswith("tok="):
                     tok = part.strip()[4:]
-        uid = SESS.get(tok)
+        REQ.tok = tok   # 5.15: /api/logout is token ko khatam karega
+        uid = sess_uid(tok)
         if not uid:
             return None
         r = q("SELECT * FROM users WHERE id=? AND active=1", (uid,), one=True)
@@ -10748,6 +10894,36 @@ def sync_status_payload():
     return st
 
 
+def _sync_folder_only():
+    """5.16: sync runs on the Google Drive folder alone: no Firebase project or API key saved, and a folder is set."""
+    S_ = SYNC._settings()
+    return not (S_.get("sync_project") or S_.get("sync_api_key")) and bool((S_.get("sync_drive_dir") or "").strip())
+
+
+def sync_on_folder():
+    """5.16: sync on with the Drive folder only. Caller holds LOCK and commits. If another device's sync file for this
+    store is already in the folder, this device's own rows are the baseline (not sent), the same as joining a Firebase
+    store that already has data (join_baseline)."""
+    S2 = SYNC._settings()
+    folder = (S2.get("sync_drive_dir") or "").strip()
+    store = (S2.get("sync_store") or "").strip()
+    if not SYNC.prefix:
+        raise ApiError(400, "Pehle is PC ka naam likhein (PC1, PC2...), phir sync on karein")
+    if not medsync.valid_store(store):
+        raise ApiError(400, "Store ka naam 2 se 64 tak: harf, number, - ya _ (sab devices par ek hi)")
+    if not os.path.isdir(folder):
+        raise ApiError(400, "Google Drive folder nahi mila. Pehle folder chunein.")
+    msg = SYNC.enable_check(store)
+    if msg:
+        raise ApiError(400, msg)
+    if not SYNC._meta("store_bound") and SYNC.folder_has_store(folder, store):
+        SYNC.join_baseline()
+    SYNC.bind_store(store)
+    x("INSERT OR REPLACE INTO settings(k,v) VALUES('sync_on','1')")
+    SYNC.resume()
+    SYNC.flush_local()
+
+
 def sync_config(body, u):
     """Settings > Live sync: Firebase project, Web API key, store, PC ka naam, on/off. Google sign-in g_sync_start se."""
     changed = []
@@ -10782,7 +10958,7 @@ def sync_config(body, u):
                     raise ApiError(400, "Firebase Web API key galat lagti hai")
                 x("INSERT OR REPLACE INTO settings(k,v) VALUES('sync_api_key',?)", (v,))
                 changed.append("api_key")
-        if "drive_dir" in body:
+        if "drive_dir" in body and not globals().get("PHONE_APP"):   # 5.16: a phone's folder is chosen on the phone only
             # 5.11: Google Drive folder (PC par path). Khali = folder band. Likhne ki ijazat ek chhoti file se dekhte hain.
             v = str(body.get("drive_dir") or "").strip().strip('"')
             if v:
@@ -10799,7 +10975,11 @@ def sync_config(body, u):
             changed.append("drive_dir")
         if "on" in body:
             want = body.get("on") in (True, 1, "1", "true")
-            if want:
+            if want and _sync_folder_only():
+                sync_on_folder()                # 5.16: Google Drive folder only (no Firebase)
+                changed.append("on")
+                sync_kick("on")
+            elif want:
                 S2 = SYNC._settings()
                 if not SYNC.prefix:
                     raise ApiError(400, "Pehle is PC ka naam likhein (PC1, PC2...), phir sync on karein")

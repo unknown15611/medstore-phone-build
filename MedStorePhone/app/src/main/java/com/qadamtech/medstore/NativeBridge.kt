@@ -39,4 +39,36 @@ class NativeBridge(private val activity: MainActivity) {
     /** 5.13: installs an update APK that the engine downloaded. Returns OK, or NEED_PERMISSION (Settings opened). */
     @JavascriptInterface
     fun installUpdate(path: String): String = AppUpdater.install(activity, path)
+
+    /** 5.14: is Google sign-in set up in this APK? (its Web client ID was given at build time) */
+    @JavascriptInterface
+    fun googleConfigured(): Boolean = BuildConfig.GOOGLE_WEB_CLIENT_ID.isNotBlank()
+
+    /** 5.14: "Google se login" on the phone login screen. The answer comes back to the page as medstoreGoogleResult(json). */
+    @JavascriptInterface
+    fun googleSignIn() {
+        activity.runOnUiThread { activity.googleSignIn() }
+    }
+
+    /** 5.16: "Google Drive folder chunein" on the Live sync card. Opens Android's folder picker. */
+    @JavascriptInterface
+    fun chooseSyncFolder() {
+        activity.runOnUiThread { activity.chooseSyncFolder() }
+    }
+
+    /** 5.16: the chosen Drive folder for the Live sync card: JSON {"set","name","status","at"}. */
+    @JavascriptInterface
+    fun syncFolderInfo(): String = DriveSync.infoJson(activity)
+
+    /** 5.16: "Abhi sync karein" for the Drive folder. Runs in the background; the message comes back as medstoreDriveResult(message). */
+    @JavascriptInterface
+    fun syncFolderNow() {
+        activity.syncFolderNowAsync()
+    }
+
+    /** 5.16: "Folder hatayein": forgets the Drive folder. The app's data and backups stay. */
+    @JavascriptInterface
+    fun clearSyncFolder() {
+        activity.runOnUiThread { activity.clearSyncFolder() }
+    }
 }

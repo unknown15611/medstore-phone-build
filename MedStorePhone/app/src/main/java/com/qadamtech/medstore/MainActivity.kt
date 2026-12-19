@@ -33,9 +33,19 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.credentials.Credential
+import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.NoCredentialException
+import androidx.lifecycle.lifecycleScope
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.documentfile.provider.DocumentFile
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -77,6 +87,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** 5.16: "Google Drive folder chunein" on the Live sync card. The folder carries the files between this store's devices. */
+    private val syncTreeLauncher = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) {
+            sendDriveResult("Folder nahi chuna gaya")
+            return@registerForActivityResult
+        }
+        try {
+            DriveSync.setTree(this, uri)
+        } catch (e: Exception) {
+            sendDriveResult("Drive folder save nahi hua: ${e.message ?: "masla"}")
+            return@registerForActivityResult
+        }
+        DriveSync.startLoop(this)
+        io.execute { sendDriveResult(DriveSync.syncOnce(this)) }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         web = WebView(this)
@@ -99,11 +125,13 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         io.execute { Engine.appActive(true) }     // 5.11: app open: sync round soon, same-Wi-Fi link on
+        DriveSync.startLoop(this)                 // 5.16: Drive folder copy every minute, while the app is open
     }
 
     override fun onStop() {
         super.onStop()
         io.execute { Engine.appActive(false) }    // 5.11: app in background: no sync (owner's choice)
+        DriveSync.stopLoop()                      // 5.16: and no Drive folder copy either
         if (BackupManager.treeUri(this) != null) BackupManager.backupSoon(this)
     }
 
@@ -360,6 +388,40 @@ class MainActivity : ComponentActivity() {
         treeLauncher.launch(null)
     }
 
+    /** 5.16: "Google Drive folder chunein" on the Live sync card (NativeBridge). */
+    fun chooseSyncFolder() {
+        syncTreeLauncher.launch(null)
+    }
+
+    /** 5.16: "Abhi sync karein" for the Drive folder. Runs in the background; the message goes back to the page. */
+    fun syncFolderNowAsync() {
+        io.execute { sendDriveResult(DriveSync.syncOnce(this)) }
+    }
+
+    /** 5.16: "Folder hatayein": forgets the Drive folder. The app's data and backups stay. */
+    fun clearSyncFolder() {
+        DriveSync.stopLoop()
+        DriveSync.clearTree(this)
+        io.execute {
+            try {
+                Engine.syncFolderSet(this, false)
+            } catch (e: Exception) {
+                // the engine is not running yet: nothing to clear there
+            }
+            sendDriveResult("Drive folder hata diya")
+        }
+    }
+
+    /** Sends a message to the Live sync card: window.medstoreDriveResult(message). */
+    private fun sendDriveResult(msg: String) {
+        runOnUiThread {
+            web.evaluateJavascript(
+                "window.medstoreDriveResult && window.medstoreDriveResult(" + JSONObject.quote(msg) + ")",
+                null
+            )
+        }
+    }
+
     fun backupNow() {
         if (BackupManager.treeUri(this) == null) {
             toast("Pehle 'Backup folder chunein' dabayein")
@@ -434,6 +496,62 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    /** 5.14: "Google se login" on the phone login screen. Opens the Google account picker (Credential Manager).
+     *  Needs the Web client ID this APK was built with; no website address and no secret. The result goes back
+     *  to the page as window.medstoreGoogleResult(json): {"ok":true,"credential":"<Google ID token>"} or {"ok":false,"error":...}. */
+    fun googleSignIn() {
+        val clientId = BuildConfig.GOOGLE_WEB_CLIENT_ID
+        if (clientId.isBlank()) {
+            sendGoogleResult(JSONObject().put("ok", false).put("error", "not_configured"))
+            return
+        }
+        lifecycleScope.launch {
+            val out = JSONObject()
+            try {
+                // Saved login first: only accounts that signed in to this app before (one tap if there is one).
+                // No such account yet on this phone: show every Google account.
+                val credential = try {
+                    requestGoogleCredential(clientId, onlyAuthorized = true)
+                } catch (e: NoCredentialException) {
+                    requestGoogleCredential(clientId, onlyAuthorized = false)
+                }
+                if (credential is CustomCredential &&
+                    credential.type == GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+                ) {
+                    val google = GoogleIdTokenCredential.createFrom(credential.data)
+                    out.put("ok", true).put("credential", google.idToken)
+                } else {
+                    out.put("ok", false).put("error", "failed")
+                }
+            } catch (e: CancellationException) {
+                throw e // the screen is closing; never swallow a coroutine cancellation
+            } catch (e: Exception) {
+                // picker closed, no Google account on this phone, or Google Play services missing
+                out.put("ok", false).put("error", "cancelled_or_failed")
+            }
+            sendGoogleResult(out)
+        }
+    }
+
+    /** One Credential Manager request for a Google ID token. onlyAuthorized = true: only accounts that signed in to
+     *  this app before, with auto-select (no account list when there is one). */
+    private suspend fun requestGoogleCredential(clientId: String, onlyAuthorized: Boolean): Credential {
+        val option = GetGoogleIdOption.Builder()
+            .setFilterByAuthorizedAccounts(onlyAuthorized)
+            .setServerClientId(clientId)
+            .setAutoSelectEnabled(onlyAuthorized)
+            .build()
+        val request = GetCredentialRequest.Builder().addCredentialOption(option).build()
+        return CredentialManager.create(this).getCredential(context = this, request = request).credential
+    }
+
+    private fun sendGoogleResult(json: JSONObject) {
+        web.evaluateJavascript(
+            "window.medstoreGoogleResult && window.medstoreGoogleResult(" + JSONObject.quote(json.toString()) + ")",
+            null
+        )
     }
 
     private fun toast(msg: String, long: Boolean = false) {

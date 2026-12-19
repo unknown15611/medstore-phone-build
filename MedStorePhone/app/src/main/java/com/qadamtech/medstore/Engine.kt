@@ -36,18 +36,43 @@ object Engine {
         return "LCL$sign$hours"
     }
 
-    /** Imports the engine once, without starting the web server (used by background backups). */
+    /** 5.16: the engine is created by one thread at a time: the Drive sync can start before the server does. */
+    private val pyLock = Any()
+
+    /** Imports the engine once, without starting the web server (used by background backups and the Drive sync). */
     fun init(ctx: Context) {
-        Python.getInstance().getModule("android_main")
-            .callAttr("engine", dataDir(ctx), machineId(ctx), tzString())
+        synchronized(pyLock) {
+            Python.getInstance().getModule("android_main")
+                .callAttr("engine", dataDir(ctx), machineId(ctx), tzString())
+        }
     }
 
     /** Starts the local web server (once) and returns JSON with port, key and version. */
     fun start(ctx: Context): JSONObject {
-        val raw = Python.getInstance().getModule("android_main")
-            .callAttr("start", dataDir(ctx), machineId(ctx), tzString(), BuildConfig.VERSION_CODE)
-            .toString()
+        val raw = synchronized(pyLock) {
+            Python.getInstance().getModule("android_main")
+                .callAttr("start", dataDir(ctx), machineId(ctx), tzString(), BuildConfig.VERSION_CODE, BuildConfig.GOOGLE_WEB_CLIENT_ID)
+                .toString()
+        }
         return JSONObject(raw)
+    }
+
+    /** 5.16: the Drive folder's file prefix, this phone's own file names, and the app's mirror folder (JSON). */
+    fun syncFolderInfo(ctx: Context): JSONObject {
+        init(ctx)
+        return JSONObject(Python.getInstance().getModule("android_main").callAttr("drive_folder_info").toString())
+    }
+
+    /** 5.16: marks the app's mirror folder as the sync folder (on), or removes it (off). */
+    fun syncFolderSet(ctx: Context, on: Boolean) {
+        init(ctx)
+        Python.getInstance().getModule("android_main").callAttr("drive_folder_set", on)
+    }
+
+    /** 5.16: one sync round now, after the Drive copy step. Returns JSON: ok, on, and the folder status. */
+    fun syncFolderRound(ctx: Context): JSONObject {
+        init(ctx)
+        return JSONObject(Python.getInstance().getModule("android_main").callAttr("drive_folder_round").toString())
     }
 
     fun backupModule(ctx: Context): PyObject {

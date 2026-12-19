@@ -119,6 +119,11 @@ def drive_name(store, dev):
     return "%s%s-%s.jsonl" % (DRIVE_PREFIX, drive_safe(store), dev)
 
 
+def drive_cat_name(store, dev):
+    """5.16: this device's catalog file in the shared folder (written by server.cat_folder_round)."""
+    return "%s%s-catalog-%s.json" % (DRIVE_PREFIX, drive_safe(store), dev)
+
+
 def drive_append(path, data):
     """Adds whole lines to this PC's own file in the shared folder. If an earlier write was cut short, that partial
     line (only ever ours) is removed first, so new lines always start on a line of their own."""
@@ -483,6 +488,7 @@ class Engine:
         self.device_path = device_path     # device file: prefix, device id and LAN peers (outside the database)
         self.lan_state = {}                # per peer: next round time, last result (memory only)
         self._lan_lock = threading.Lock()
+        self.folder_hook = None                # 5.16: server.py copies the store's catalog file through the folder
         self._folder_lock = threading.Lock()   # 5.11: one folder round at a time
         self.folder_err = ""                   # last folder problem (empty when the last round worked)
         self.folder_last = ""                  # when the last folder round worked
@@ -579,8 +585,10 @@ class Engine:
             names = [d[0] for d in cur.description]
             for r in cur.fetchall():
                 row = dict(zip(names, r))
-                if row.get("uid"):
-                    self._shadow_put(t, row["uid"], row["id"], self._snapshot(t, row))
+                if not row.get("uid"):   # 5.16: rows made while sync was off get their uid only at the first flush; give it now
+                    row["uid"] = _new_uid()
+                    c.execute("UPDATE %s SET uid=? WHERE id=?" % t, (row["uid"], row["id"]))
+                self._shadow_put(t, row["uid"], row["id"], self._snapshot(t, row))
         for k in SETTINGS_SYNC:
             r = c.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone()
             self._shadow_put("settings", k, 0, {"v": r[0] if r else None})
@@ -1119,6 +1127,11 @@ class Engine:
                 raise SyncError("shared folder nahi mila (%s)" % folder)
             written = self._folder_out(folder, store)
             applied, files = self._folder_in(folder, store)
+            if self.folder_hook is not None:   # 5.16: the catalog file; its own errors do not stop sync
+                try:
+                    self.folder_hook(folder, store)
+                except Exception as e:  # noqa: BLE001
+                    self.log("folder catalog: %s: %s" % (type(e).__name__, str(e)[:200]))
         except (OSError, SyncError) as e:
             msg = "%s: %s" % (type(e).__name__, str(e)[:200])
             if msg != self.folder_err:
@@ -1172,6 +1185,23 @@ class Engine:
             self._retry_parked()
             self.c.commit()
         return applied, files
+
+    def folder_has_store(self, folder, store):
+        """5.16: True when the shared folder already has another device's sync file for this store, with lines in it.
+        A device that turns sync on for such a store keeps its own rows as the baseline (see join_baseline)."""
+        prefix = DRIVE_PREFIX + drive_safe(store) + "-"
+        for name in sorted(os.listdir(folder)):
+            if not (name.startswith(prefix) and name.endswith(".jsonl")):
+                continue
+            dev = name[len(prefix):-len(".jsonl")]
+            if dev == self.dev or not DEV_RE.fullmatch(dev):
+                continue
+            try:
+                if os.path.getsize(os.path.join(folder, name)) > 0:
+                    return True
+            except OSError:
+                continue
+        return False
 
     def _folder_read(self, path, name, dev):
         """New whole lines of one PC's file since the last round. A line still being written waits for the next round.

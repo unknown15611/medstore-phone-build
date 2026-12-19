@@ -82,6 +82,15 @@ jobs:
           echo "MEDSTORE_VERSION_CODE=$((60000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
           echo "MEDSTORE_VERSION_NAME=5.10.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
 
+      - name: Google sign-in client ID (5.14, public Web client ID; empty keeps Google login off)
+        env:
+          GOOGLE_WEB_CLIENT_ID: ${{ vars.MEDSTORE_GOOGLE_WEB_CLIENT_ID }}
+        run: |
+          echo "MEDSTORE_GOOGLE_WEB_CLIENT_ID=$GOOGLE_WEB_CLIENT_ID" >> "$GITHUB_ENV"
+          if [ -z "$GOOGLE_WEB_CLIENT_ID" ]; then
+            echo "::notice::MEDSTORE_GOOGLE_WEB_CLIENT_ID repository variable is not set. Google login stays off in this APK."
+          fi
+
       - name: Build APK
         working-directory: MedStorePhone
         run: |
