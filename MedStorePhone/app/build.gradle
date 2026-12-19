@@ -13,7 +13,7 @@ android {
         minSdk 24
         targetSdk 35
         versionCode(Integer.parseInt(System.getenv("MEDSTORE_VERSION_CODE") ?: "60001"))
-        versionName(System.getenv("MEDSTORE_VERSION_NAME") ?: "5.10.0")
+        versionName(System.getenv("MEDSTORE_VERSION_NAME") ?: "5.16.0")
         // 5.14: Web client ID for Google sign-in on the phone. It is public (not a secret). Empty = Google login off.
         buildConfigField 'String', 'GOOGLE_WEB_CLIENT_ID', '"' + (System.getenv("MEDSTORE_GOOGLE_WEB_CLIENT_ID") ?: "") + '"'
         ndk {
